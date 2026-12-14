@@ -1,0 +1,47 @@
+#!/bin/bash
+#SBATCH --account=ACD115198
+#SBATCH --partition=8gpus
+#SBATCH --nodes=1
+#SBATCH --cpus-per-task=8
+#SBATCH --gpus-per-node=1
+#SBATCH --time=4:00:00
+#SBATCH --signal=B:USR1@180
+
+source "$HOME/.bashrc"
+set -eo pipefail
+echo "========================================"
+echo "Start Time: $(date '+%Y-%m-%d %H:%M:%S')"
+echo "========================================"
+START_TIME=$(date +%s)
+
+finish() {
+    END_TIME=$(date +%s)
+    echo "========================================"
+    echo "End Time: $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Total Cost: $((END_TIME - START_TIME)) s"
+    echo "========================================"
+}
+trap finish EXIT
+
+# Submit from the Mirage checkout. Launch only a previously frozen queue.
+cd "${SLURM_SUBMIT_DIR:?Submit this job from the Mirage repository}"
+export PYTHONPATH="$PWD/src"
+ROOT=${1:?Pass the absolute frozen campaign directory}
+PYTHON=${MIRAGE_LAUNCHER_PYTHON:-"$PWD/.venv/bin/python"}
+child=""
+warn_stop() {
+    if [[ -n "$child" ]]; then
+        kill -USR1 "$child" 2>/dev/null || true
+    fi
+}
+trap warn_stop USR1 TERM
+"$PYTHON" -m mirage resume "$ROOT" &
+child=$!
+# A trapped Slurm warning interrupts wait. Keep the allocation during drain.
+while true; do
+    status=0
+    wait "$child" || status=$?
+    if ! kill -0 "$child" 2>/dev/null; then
+        exit "$status"
+    fi
+done
