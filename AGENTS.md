@@ -16,7 +16,9 @@ Read [the architecture specification](specs/architecture.md) and the relevant co
 
 Spec-Anchored is a form of Spec-Driven Development (SDD) that uses the approved specifications as the shared source of truth for engineers and agents. Before development, agree on requirements, design, and expected behavior. During development, the agent implements the approved specifications while engineers review, make decisions, and verify the work. After development, keep the specifications and code in sync through reviewed changes.
 
-Maintain one specification per component in both Notion and the repository. Use the component name as the Notion page title and store the corresponding file directly under `spec/` as `spec/<component-name>.md`. Each specification covers both requirements and design and may cover multiple implementation files.
+Maintain one specification per component in both Notion and the repository. Use the component name as the Notion page title and store the corresponding file directly under `spec/` as `spec/<component-name>.md`. A specification may cover multiple implementation files.
+
+The headings **Requirements** and **Design** are optional. When either heading appears, interpret that section according to the corresponding definition below. If either or both headings are absent, read the specification as written. Do not flag a missing heading as a gap or require the content to be split into separate sections.
 
 - **Requirements** define the component's purpose, observable behavior, and acceptance criteria. Give functional requirements stable IDs such as `FR-1`. Document public interfaces with type annotations and docstrings, including preconditions, return values, and expected exceptions where applicable. Include relevant constraints, invariants, and an end-to-end example.
 - **Design** describes the technical approach and execution flow. Link design decisions to the applicable requirement IDs. Include data structures, algorithms, internal interfaces, and dependencies where they clarify the implementation.
