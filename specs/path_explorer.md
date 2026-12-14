@@ -1,94 +1,103 @@
 # Path Explorer
 
-# Requirement
+The Explorer selects ordered paths for one primary tensor. The engine runs each path through the [Registry](transformation_registry.md) and returns its result. The Explorer commits that evidence to [Coverage and Deduplication](coverage_and_deduplication.md) and updates its strategy. The objective is to discover as many **distinct representation classes** as possible within a fixed number of paths. Each new **key** is still retained.
 
-## Purpose
+## Requirements
 
-Path Explorer proposes the paths, i.e. ordered sequences of transformations, for the Transformation Registry to execute on one input tensor. It delegates the choice of each target to a pluggable `TargetStrategy`, expands the target into paths, and forwards each execution result to Coverage & Deduplication. It does not execute paths or inspect tensors.
+### FR-0 — Search space and budgets
 
-## Functional Requirements
+Use the [shared Path and PathSpec](tensor_representation_state_model.md#fr-3--target-path-specification). A path is an exact permutation of a target. It has no repeated type. The engine creates a separate explorer for each original case, device and distinct primary, even when other inputs need joint reconstruction.
 
-### FR-0 — Common setting
+| Setting | Default | Contract |
+| --- | --- | --- |
+| `max_length` | 3 | Integer from 1 through 5. With `k` allowed types, use `min(max_length, k)`. Use 1 for a scalar and 0 for an empty tensor. |
+| `path_budget` | 256 | Positive integer per primary. Charge each issued path once, including failures, crashes and duplicate outputs. |
+| `parameter_budget` | 32 | Positive integer per path, supplied by the engine to the Registry. Each attempted backward parameter branch consumes one unit. |
+| `paths_per_target` | `None` | Optional positive cap when a strategy delegates ordering to the Explorer. An explicit path proposal always yields one path. |
+
+The engine stops at the path limit or on exhaustion. If interrupted, record the reason. Never stop a comparison run early merely because it has retained a particular number of keys. The [milestone](milestone.md#fr-1--baseline-adapter) passes `max_length=5` explicitly. Both defaults use the same upper bound.
 
 ```python
-# From the State Model spec: RepresentationState, TransformationType, PathSpec
-# From the Coverage & Deduplication spec: CoverageTracker, PathOutcome
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
-Path = tuple[TransformationType, ...]
-"""Transformations applied, in order, to the contiguous preimage C to obtain B;
-non-empty, no transformation appears twice. Concrete params are chosen by the Registry."""
-
-ContextKey = tuple[int, bool, bool, bool]
-"""(min(ndim, 5), has a size-1 dim, is complex, has no elements) of an input tensor.
-Inputs are grouped by ContextKey, e.g. (3, True, True, False), and each group keeps
-its own bandit statistics; different groups do not share Thompson sampling
-distributions."""
+ContextKey = tuple[int, bool, bool, bool, str, str, str]
 
 
 def context_of(state: RepresentationState) -> ContextKey:
-    """Transfer RepresentationState into ContextKey"""
+    """Return capped rank, has singleton, is complex, empty, dtype family,
+    device type and initial layout kind. Derive all fields from state.
+    """
+    ...
 ```
 
-### FR-1 — [Generate target]
+Use `min(len(shape), 5)`, `1 in shape`, `dtype.is_complex`, `0 in shape`, the dtype family, `device.type` and the first component of `representation_class(state)`. Use families `bool`, `integer`, `floating` or `complex` for ordinary numeric types and the exact dtype name for other supported types. Share strategy observations only within the same context and experiment configuration, including the vocabulary, parameter budget and candidate policy. The original key and class are always specific to the current primary.
 
-Choose the next PathSpec for the current input by delegating to a `TargetStrategy`.
-
-#### Interface
+### FR-1 — Generate target
 
 ```python
 @dataclass(frozen=True)
 class TargetContext:
-    """What a strategy may read when proposing a target for one input. (Especially for Contextual Multi-Armed Bandit)
-
-    Attributes:
-            initial: Representation state of the input tensor A.
-            context: context_of(initial).
-            seed: The explorer's seed for this input; strategies derive their random choices from it.
-            transforms: Transformations a target may use, sorted.
-            max_length: Effective maximum number of transformations in a target.
-            tracker: This input's coverage and deduplication records; read only.
-    """
+    """Read-only input to a strategy. Transforms are sorted by enum value."""
 
     initial: RepresentationState
     context: ContextKey
     seed: int
     transforms: tuple[TransformationType, ...]
     max_length: int
-    tracker: CoverageTracker
+    parameter_budget: int
+    tracker: CoverageView
+
+
+@dataclass(frozen=True)
+class GuidanceDecision:
+    """Winners on the same highest-scoring candidates, using one seeded order."""
+
+    path: Path
+    tied_for_best: int
+    seeded_winner: Path
+    gain_winner: Path
+
+
+@dataclass(frozen=True)
+class TargetProposal:
+    """An exact set and optionally the selected unseen ordering and Bandit evidence."""
+
+    spec: PathSpec
+    path: Path | None = None
+    guidance: GuidanceDecision | None = None
 
 
 @dataclass(frozen=True)
 class Observation:
-    """The result of executing one proposed path.
-
-    Attributes:
-            new_class: Whether B's representation class is new for this input;
-                    None unless outcome is "succeeded".
-            failed_step: Index in path of the failing transformation, if known.
-    """
+    """All observed classes and the number new to this primary before the commit."""
 
     path: Path
-    outcome: PathOutcome
-    new_class: bool | None
-    failed_step: int | None = None
+    classes: frozenset[RepresentationClass]
+    new_classes: int
+    termination: Termination
+    interruption: FailureInfo | None
 
 
 class TargetStrategy(Protocol):
-    """Chooses targets. One strategy object may serve many inputs."""
+    def propose(self, ctx: TargetContext) -> TargetProposal | None:
+        """Return an eligible proposal, or None exactly when no unseen path remains.
 
-    def propose(self, ctx: TargetContext) -> PathSpec | None:
-        """Return a non-empty target whose transformations are distinct, all in ctx.transforms, at most ctx.max_length in number, and that has at least one ordering not
-        ctx.tracker.is_seen; or None if no such target exists. Given the same strategy state and the same ctx, return the same result."""
+        Repeated queries under identical state must return the same proposal.
+        Do not modify the tracker or learning state.
+        """
+        ...
 
     def observe(self, ctx: TargetContext, obs: Observation) -> None:
-        """Update the strategy's state with one execution result."""
+        """Update strategy state once after a committed result. Never write to the tracker."""
+        ...
 
 
 class PathExplorer:
-    """Proposes paths for one input tensor; create one explorer per input.
-    The strategy may be shared across explorers."""
+    """Issue at most one pending path for a primary. Callers may query tracker."""
 
-    tracker: CoverageTracker  # created by the explorer; read by callers for reports
+    tracker: CoverageView
 
     def __init__(
         self,
@@ -99,335 +108,291 @@ class PathExplorer:
         max_length: int = 3,
         paths_per_target: int | None = None,
         guided: bool = True,
+        *,
+        path_budget: int = 256,
+        parameter_budget: int = 32,
     ) -> None:
-        """Create the tracker with the effective max length, which is max_length,
-        but 1 if initial is 0-dim and 0 (no paths) if it has no elements, and record
-        initial as the input's own representation.
+        """Validate settings and initialize the tracker with the effective length.
 
-        Args:
-                seed: Passed to the strategy as TargetContext.seed. Give each input a different seed, e.g. derived from its test case and parameter name.
-                paths_per_target: The most paths taken from one target; None for no limit.
-                        Used only when guided is True.
-                guided: If True, paths are ordered and taken by coverage (FR-2). If False,
-                        one unseen ordering of each target is chosen at random, for the Random
-                        baseline.
-
-        Raises: ValueError if transforms is empty or has duplicates, max_length
-                is less than 1, or paths_per_target is less than 1.
+        Register the primary's original key and class before any proposal.
+        Raise ValueError for an empty, duplicate or unknown vocabulary, invalid
+        limits or incompatible strategy settings. Random requires guided=False.
+        Bandit and Greedy require guided=True.
         """
+        ...
 
-    def next_target(self) -> PathSpec | None:
-        """The strategy's proposal for this input, checked against INV-FR1-1.
+    def next_target(self) -> TargetProposal | None:
+        """Preview the next fresh proposal without consuming a path.
 
-        Returns: None if the strategy returns None or the effective max length is 0.
-
-        Raises: ValueError if the strategy's proposal does not satisfy INV-FR1-1.
+        Return None at the budget, zero effective length or exhaustion.
+        Raise ValueError for an invalid strategy proposal, including premature
+        exhaustion, an unavailable ordering or a path outside its target.
         """
+        ...
 ```
 
-### FR-2 — [Generate path]
+`CoverageView` exposes only `is_seen`, `unseen_count`, `requirements_of`, `unattempted_requirements`, `seen_classes` and `report` with the query signatures in Coverage. Give strategies a read-only view over the live tracker. The Explorer keeps the writable tracker private and exposes the same query view to callers.
 
-Expand a target from FR-1 into paths: every ordering of its transformations not yet recorded in the tracker, with orderings covering more unattempted requirements first, then in the seeded order. `next_path` keeps taking the first such path from the current target while it still covers an unattempted requirement and fewer than `paths_per_target` paths have been taken from that target; otherwise it asks FR-1 for a new target. With `paths_per_target = 1`, only one path is taken per target.
+Only nonempty targets of allowed distinct types within the effective length qualify. Check availability with `tracker.unseen_count(len(spec.transformations), target=spec)`. A concrete ordering must additionally satisfy the exact set contract and be unseen. A strategy may serve many primaries in a single worker. Each worker keeps its own learning state.
 
-If `guided` is False, `next_path` instead takes one unseen ordering of each target, chosen at random.
-
-#### Interface
+### FR-2 — Generate path
 
 ```python
-class PathExplorer:  # (continued)
+class PathExplorer:  # continued
     def paths_for(self, spec: PathSpec) -> tuple[Path, ...]:
-        """Orderings of spec.transformations, treated as a set, that are not
-        tracker.is_seen, sorted by the number of requirements in
-        tracker.requirements_of(path) that are in tracker.unattempted_requirements()
-        (descending), then in the seeded order. Depends only on the seed and tracker state.
+        """Rank all unseen permutations by decreasing forward gain, then seeded order.
 
-        Raises: ValueError if spec is empty, repeats or names an unknown transformation, or has more transformations than the effective max length.
+        Raise ValueError for a target outside this primary's allowed search space.
         """
+        ...
 
     def next_path(self) -> Path | None:
-        """The next path to execute. If guided, the first path of paths_for(target):
-        target stays the current target while that path covers an unattempted
-        requirement and fewer than paths_per_target paths have been taken from it, and is otherwise a new next_target(), from which at least one path is taken. If not guided, an unseen ordering of next_target() chosen at random. The caller must report each returned path before calling again.
+        """Issue one unseen path or return None after budget or search exhaustion.
 
-        Returns: None if next_target returns None.
-
-        Raises: ValueError if the path last returned has not been reported.
+        Honor an explicit proposal ordering. Otherwise use the target policy
+        below. Raise ValueError while a previously issued path is pending.
         """
+        ...
 ```
 
-### FR-3 — [Report Result]
+Forward gain is the size of the intersection between `tracker.requirements_of(path)` and `tracker.unattempted_requirements("forward")`. It measures potential coverage before execution. Only `report` can commit actual coverage.
 
-Record each execution result in the tracker, then pass it to the strategy.
-
-#### Interface
+### FR-3 — Report result
 
 ```python
-class PathExplorer:  # (continued)
-    def report(
-        self,
-        path: Path,
-        outcome: PathOutcome,
-        state: RepresentationState | None = None,
-        reason: str | None = None,
-        failed_step: int | None = None,
-    ) -> bool:
-        """Record path with its outcome in the tracker; if outcome is "succeeded", add state as B's representation; then call strategy.observe once.
+class ObservationError(RuntimeError):
+    """A post-commit strategy error. Preserve the original cause and all new groups."""
 
-        Args:
-                state: B's representation state; required for "succeeded", None otherwise.
-                reason: Required for "failed" and "crashed"; None for "succeeded".
-                failed_step: Index in path of the failing transformation, if the Registry
-                        reports it; None for "succeeded". Passed to the tracker, so requirements
-                        after that step are not marked attempted.
+    retained: tuple[ValidatedCandidate, ...]
 
-        Returns: True if outcome is "succeeded" and B's representation_key is new for this input, so the caller keeps B; otherwise False.
 
-        Raises: ValueError if path is not the path last returned by next_path, was
-                already reported, or the other arguments do not match outcome.
+class PathExplorer:  # continued
+    def report(self, result: ExecutionResult) -> tuple[ValidatedCandidate, ...]:
+        """Commit one path and return its first-seen keys' groups in attempt order.
+
+        Include independently replayable candidates from interrupted paths.
+        Return an empty tuple when none qualify. Raise ValueError before any
+        write for a missing or wrong pending path, invalid trace or payload.
+        Raise ObservationError with the retained tuple if feedback fails after commit.
         """
+        ...
+
+    def guidance_decisions(self) -> tuple[GuidanceDecision, ...]:
+        """Return one immutable diagnostic per issued Bandit path, empty otherwise."""
+        ...
 ```
 
-## Constraints & Invariants (Optional)
+**Invariants.** Valid proposals and paths obey FR-0 and the exact target contract (INV-FR1-1, INV-FR2-1). Equal input, configuration, seed, worker history and tracker state give identical choices across processes in the same runtime (INV-FR1-2, INV-FR2-2). Only the Explorer writes the tracker, starting with the original primary (INV-FR1-3, INV-FR1-4). Each issued path must be reported once before another can be issued. At most the smaller of the path budget and the finite path count can be issued (INV-FR2-3, INV-FR3-1). The tracker commits before `observe` (INV-FR3-2).
 
-INV-FR1-1 — Valid Proposals: Every PathSpec returned by `next_target` is non-empty, has distinct transformations, all in transforms, at most the effective max length in number, and at least one ordering not recorded in the tracker.
+## Design
 
-INV-FR1-2 — Determinism: next_target depends only on the seed and on the tracker's and the strategy's state. If the strategy satisfies its contract, the same state gives the same result in any process; no result depends on set iteration order or hash().
+### D1 — Proposal and randomness (FR-0, FR-1)
 
-INV-FR1-3 — Strategy Isolation: A strategy reads the tracker but never writes to it; only report writes to the tracker.
+The caller supplies `primary_seed` via `PathExplorer(..., seed=primary_seed)`, exposed to the strategy as `ctx.seed`. Derive it by hashing `[strategy_seed, api, corpus_id, device, primary]` with SHA-256 using the encoding and integer conversion below. Preserve the strategy seed separately. For each random stream, hash UTF-8 JSON of `[strategy_seed, primary_seed, paths_attempted, purpose, coordinates]` with compact separators and ASCII escaping. Convert the digest to an unsigned big-endian integer for `random.Random`. Use the pre-issue report count and stable coordinates such as length, enum values, target or suffix. Use distinct purposes for path ranks, candidate sampling, tree splits, Dirichlet draws and tie breaking. Consume successive draws within a stream in canonical order. Sort sets before traversal. Never seed with Python's process-local `hash()`.
 
-INV-FR1-4 — Baseline: The input's own representation is recorded before the first proposal, so no B with the same `representation_key` as the input is reported as new.
-
-INV-FR2-1 — Valid Paths: Every Path returned by next_path is an ordering of a PathSpec returned by next_target and is not recorded in the tracker.
-
-INV-FR2-2 — Determinism: paths_for depends only on the seed and the tracker's state; next_path depends only on the seed, the current target and the number of paths taken from it, and the tracker's and the strategy's state. The same state gives the same result in any process.
-
-INV-FR2-3 — Termination: Since every returned path is new and is recorded when reported, next_path returns None after at most as many calls as there are distinct paths within the effective max length.
-
-INV-FR3-1 — Report Protocol: Each path returned by next_path is reported exactly once before next_path is called again.
-
-INV-FR3-2 — Record Order: The tracker records the result before `strategy.observe` is called, and strategy.observe is called exactly once per report.
-
-# **Design**
-
-## Summary
-
-Each input tensor gets its own `Path Explorer`, which decides which transformations to try next but never runs them itself. A strategy picks a `PathSpec`, a set of transformations to use, and the explorer runs orderings of it, each time the one that tries the most new neighboring pairs, until no ordering adds anything new. Each result is recorded in the `CoverageTracker` and passed back to the strategy.
-
-The greedy strategy is a coverage-guided baseline that picks the set with the most untried transformations and pairs of transformations. The random strategy, with unguided ordering, picks every path uniformly at random. The multi-armed bandit strategy uses Thompson sampling to learn, for each context (kind of input), which transformations tend to produce a tensor whose representation_class is new for the input. Every random choice comes from a per-input seed, so runs can be reproduced.
-
-## **Architecture Overview**
-
-```mermaid
-flowchart LR
-    subgraph PE["PathExplorer"]
-        direction LR
-        FR1["FR-1<br/>next_target()"]
-        FR2["FR-2<br/>paths_for() / next_path()"]
-        FR3["FR-3<br/>report()"]
-        FR1 -->|"PathSpec"| FR2
-        FR2 -->|"Path, executed by the caller"| FR3
-    end
-
-    S["TargetStrategy"]
-    T[("CoverageTracker")]
-
-    FR1 -->|"TargetContext"| S
-    S -->|"PathSpec"| FR1
-    FR3 -->|"Observation"| S
-    FR3 -->|"record_path, add_representation"| T
-    T -.->|"coverage"| S
-    T -.->|"is_seen"| FR1
-    T -.->|"is_seen, requirements"| FR2
-```
-
-## End-to-End Example
-
-```python
-strategy = BanditStrategy(
-    seed=0
-)  # combinatorial Thompson sampling; shared across inputs
-
-explorer = PathExplorer(
-    state_a, transforms, strategy, seed=seed_a
-)  # state_a = inspect_tensor(A); seed_a from A's test case
-kept = []
-
-while (
-    len(kept) < n and (path := explorer.next_path()) is not None
-):  # FR-1 (strategy.propose) + FR-2
-    outcome, b, state_b, reason = run(
-        path
-    )  # executed by the caller (Registry + inspect_tensor)
-
-    if explorer.report(
-        path,
-        outcome,  # FR-3; also calls strategy.observe
-        state=state_b,
-        reason=reason,
-    ):
-        kept.append(b)  # B's representation is new for this input
-```
-
-## Implementation
-
-### D1 — [Generate Target]
-
-**Related Requirements:** FR-0, FR-1
-
-#### Data Structures and Algorithms (Optional)
-
-**Proposals.** `next_target` builds a fresh `TargetContext` on each call, so nothing is cached (INV-FR1-2). It then calls `strategy.propose` and checks the result against INV-FR1-1. A target has an unseen ordering if any of its at most `max_length!` (≤ 6) orderings is not `tracker.is_seen`.
-
-**`context_of`.** Returns `(min(ndim, 5), any size == 1, dtype.is_complex, numel == 0)`. Inputs with 5 or more dimensions share one context, so statistics are not split across rare cases.
-
-**Determinism.** The caller passes a per-input `seed` to `PathExplorer`, e.g. derived with SHA-256 from the test case and parameter name, and strategies read it as `ctx.seed`. Every random choice uses a `random.Random` seeded with SHA-256 over the JSON of `(strategy seed, input seed, number of paths recorded in the tracker)`, never with `hash()`. Any set, such as `tracker.unattempted_requirements()`, is sorted before it is shuffled or iterated, since its iteration order can differ between processes.
-
-**D1.1 — `GreedyCoverageStrategy`.** Coverage-guided greedy selection of a set of transformations, with one of two criteria:
-
-- `PAIRWISE` (default): pursues the "node" and "pair" requirements, i.e. which transformations have been used and which have appeared together, regardless of order. Order is left to FR-2, which covers the "edge" requirements.
-- `EXHAUSTIVE`: pursues none, so every call goes to step 2.
-
-`propose`:
-
-1. Let U be the pursued requirements in `tracker.unattempted_requirements()`. If U is not empty, score every set of 1 to `ctx.max_length` transformations from `ctx.transforms` that has an unseen ordering by how many of its "node" and "pair" requirements are in U, and return the highest-scoring set. Ties go to the smaller set, then to the seeded order.
-2. If U is empty, return the first target in (size, seeded order) that has an unseen ordering.
-3. Otherwise return None.
-
-Candidates of each size are generated with `itertools.combinations` over `ctx.transforms` in the seeded order, about 10,700 sets for k = 40 and max_length = 3. Scoring needs no orderings: a set of size L has L "node" and L(L − 1)/2 "pair" requirements; only the check for an unseen ordering looks at its at most L! orderings. After the first path from the set, FR-2 keeps taking orderings while they cover untried edges, so the edges inside the set are covered too. `observe` does nothing.
-
-**D1.2 — `BanditStrategy`.** Combinatorial Thompson sampling with statistics kept per context:
-
-- `arms[context][t] = (S, F)` for each transformation t, and `sizes[context][L] = (S, F)` for each path length L.
-- S and F start at the prior `(prior_s, prior_f)`, by default `(1, 1)`, and then count rewarded and unrewarded results.
-
-`propose`:
-
-1. For each L from 1 to `ctx.max_length`, draw from Beta(S, F) of `sizes[context][L]`, and try sizes in descending order of the draw.
-2. For the current L, draw θ_t from Beta(S, F) for every transformation, and sort them by θ_t in descending order (ties by name).
-3. Go through `itertools.combinations` of the sorted list in order, and return the first combination with an unseen ordering.
-4. If no size yields one, return None.
-
-`observe`: the reward r is 1 if the outcome is "succeeded" and `new_class` is True, otherwise 0. For each t in the path, `S += r` and `F += 1 − r`; if the outcome is "failed" and `failed_step` is set, only `path[failed_step]` gets `F += 1`. `sizes[context][len(path)]` is updated with the same r.
-
-Confirmed bugs are not used as feedback in this version. A later version may reward representation classes that have triggered bugs, reported by the downstream components.
-
-The strategy is meant to be used by one process; parallel runs give each worker its own strategy, so INV-FR1-2 holds per worker.
-
-**D1.3 — `RandomStrategy`.** The unguided baseline, used with `guided=False`. `propose` picks a path uniformly at random from all unseen paths of length 1 to `ctx.max_length` and returns its set of transformations; `observe` does nothing. To sample without listing every path, it counts the unseen orderings of each set and draws a set with that weight. FR-2 then picks one of those orderings uniformly, so each round runs a path chosen uniformly from all unseen paths. Most such paths have the maximum length: for k = 40 and max_length = 3, about 97% have length 3.
-
-#### Execution Flow
-
-```mermaid
-flowchart LR
-    A["next_target()"] --> B{"effective<br/>max length = 0?"}
-    B -- yes --> N["return None<br/>(no more targets)"]
-    B -- no --> D["strategy.propose(TargetContext)"]
-    D -- None --> N
-    D -- PathSpec --> F{"valid PathSpec?<br/>(INV-FR1-1)"}
-    F -- no --> X["raise ValueError"]
-    F -- yes --> R["return PathSpec"]
-```
-
-#### Internal Interfaces (Optional)
+A proposal is a pure function of the current context and strategy state. Repeated previews leave the next draw unchanged. Different input schedules or worker assignments can change the learned posterior. Save the order, worker assignment, strategy settings, seeds and observed results to reproduce a search. Replaying one retained mutation requires none of these draws.
 
 ```python
 class GreedyCoverageStrategy:
     def __init__(
-        self, criterion: Literal["PAIRWISE", "EXHAUSTIVE"] = "PAIRWISE", seed: int = 0
-    ) -> None: ...
+        self,
+        criterion: Literal["PAIRWISE", "EXHAUSTIVE"] = "PAIRWISE",
+        seed: int = 0,
+    ) -> None:
+        """Select by unseen nodes and pairs, or by exhaustive set order."""
+        ...
+
+
+class RandomStrategy:
+    def __init__(self, seed: int = 0) -> None:
+        """Sample a uniform unseen ordered path without replacement."""
+        ...
 
 
 class BanditStrategy:
     def __init__(
-        self, seed: int = 0, prior_s: float = 1.0, prior_f: float = 1.0
-    ) -> None: ...
-
-
-class RandomStrategy:
-    def __init__(self, seed: int = 0) -> None: ...
+        self,
+        seed: int = 0,
+        *,
+        suffix_depth: Literal[1, 2, "full", "adaptive"] = "adaptive",
+        coverage_guidance: bool = True,
+    ) -> None:
+        """Learn class-set distributions. Reject unknown modes with ValueError."""
+        ...
 ```
 
-#### Dependencies (Optional)
+The search algorithms use the standard library, including `math`, `itertools`, `hashlib`, `json` and `random`. The Explorer obtains observations from the public tracker interface and never inspects a tensor.
 
-- CoverageTracker: specified in Coverage & Deduplication. Use only the methods that spec defines, and do not implement it here; until it exists, tests use a fake that records paths and representations in memory.
-- Shared types: this spec defines Path, and Coverage & Deduplication defines PathOutcome and CoverageTracker while importing Path from here. To avoid a circular import, Path and PathOutcome should move to a shared module; which module is to be decided with the State Model owner.
-- Standard library only: random, hashlib, json, and itertools are enough. Adding third-party packages, such as numpy, is not approved by this specification.
+#### D1.1 — Greedy coverage
 
-### D2 — [Generate Path]
+For `PAIRWISE`, score a target set by the number of its nodes and unordered pairs still unattempted in **forward** execution. Among sets with an unseen ordering, maximize this score, then prefer smaller sets and seeded combination order. Generate combinations lazily over a seeded permutation of the vocabulary. Use the tracker count for that exact set in place of enumerating its permutations.
 
-**Related Requirements:** FR-0, FR-2
+For a partial set of size `r` with score `g` and `h` slots left, the best possible score is at most $g+h+rh+h(h-1)/2$. Each added type contributes at most one node, `r` pairs with selected types and its share of new pairs. Prune when this bound cannot beat the incumbent under the tie rules. Search target sizes in ascending order. If no node or pair remains, or the criterion is `EXHAUSTIVE`, take the first available set by size and seeded order. If all remaining sets score zero, apply the same tie rules. Return `TargetProposal(spec)`. The Explorer ranks orderings using all three kinds of requirements. `observe` does nothing.
 
-#### Data Structures and Algorithms (Optional)
+#### D1.2 — Uniform random baseline
 
-- A Path is a tuple, so it is hashable and can be checked with tracker.is_seen and compared directly.
-- Unattempted requirements are fetched once per call as a frozenset, so each ordering's score is a set intersection.
-- `_pending: Path | None` holds the path last returned by next_path until report clears it, and is None otherwise, including right after `__init__`. This enforces INV-FR3-1.
-- `_target: PathSpec | None` is the current target and `_taken: int` the number of paths taken from it; both are reset whenever next_target gives a new target.
+Let $N(L,s)$ be the [unseen count](coverage_and_deduplication.md#fr-1--path-deduplication) for length $L$ and suffix $s$. Draw one integer rank uniformly from `range(sum(N(L, ()) for L in lengths))` over eligible lengths. Locate its length by subtracting block sizes. Starting with an empty suffix, partition its block by the next type prepended on the left, in enum order. Each child's block size is $N(L,(t,)+s)$. Subtract skipped blocks and descend with the residual rank until the path is complete.
 
-Algorithm: exhaustive enumeration, then sorting. All orderings of the target are generated with itertools.permutations, unseen ones are kept, and they are sorted by the key (−score, seeded rank), where the seeded rank is an ordering's position after all orderings are shuffled with the seeded `random.Random`. Ties are thus broken differently for different inputs, and no ordering is favored for the names of its transformations. Enumeration is exact and simple because a target has at most max_length = 3 transformations, i.e. at most 6 orderings; a smarter search would gain nothing. The key is a total order, so the result is deterministic (INV-FR2-2).
+The child blocks are disjoint and partition the parent. Every unseen path occupies one rank, so every one has probability $1/\sum_L N(L,())$. An empty block contributes no rank. Return the selected ordering with its canonical set. FR-2 executes it directly without drawing another ordering. `observe` does nothing.
 
-When guided, next_path keeps `_target` while `_taken` is below `paths_per_target` (or there is no limit) and the first path of `paths_for(_target)` has a positive score; otherwise it calls next_target. A new target of 3 transformations yields at most 4 paths: each ordering covers 2 of the 6 edges inside the set, and the last 2 always need separate orderings. When not guided, next_path calls next_target every time and picks one of its unseen orderings with the seeded `random.Random`.
+#### D1.3 — Adaptive Bayesian Bandit
 
-Complexity: for a target of size L and k transformations, a call costs O(L! · L) for the orderings plus O(k²) to fetch the unattempted requirements, about 1,600 for k = 40. Fetching the requirements dominates, and it is negligible next to executing a path.
+**Observation and objective.** One path yields a set $S$ of distinct classes from **all** its validated primary candidates, including duplicate keys and previously known classes. A normal search with no candidates yields $\varnothing$. Learn from both `candidates_exhausted` and `budget_exhausted`. A crash, environment interruption or resource limit censors the whole observation, including earlier successes. The tracker still counts those candidates, and they remain eligible for testing. API filters and bug verdicts never enter the model.
 
-#### Execution Flow
+Fix a class alphabet $\mathcal C$ per context from the [six class components](coverage_and_deduplication.md#fr-2--representation-deduplication). With shape kind fixed, five layout kinds, three Boolean features and four lazy-bit pairs give $K=|\mathcal C|=160$ labels. Some labels may be unreachable. For this primary take $U=\mathcal C\setminus\operatorname{seenClasses}(A)$ **before** registering this path, including the original among seen classes. The reward is
 
-```mermaid
-flowchart LR
-    A["next_path()"] --> P{"previous path<br/>unreported?"}
-    P -- yes --> X1["raise ValueError"]
-    P -- no --> G{"guided?"}
-    G -- yes --> K{"keep _target?<br/>(below limit and<br/>best score > 0)"}
-    K -- yes --> PF["first path of<br/>paths_for(_target)"]
-    K -- no --> T["next_target()"]
-    T -- PathSpec --> PF
-    T -- None --> N["return None"]
-    G -- no --> T2["next_target()"]
-    T2 -- PathSpec --> RND["random unseen<br/>ordering"]
-    T2 -- None --> N
-    PF --> F["store as _pending"]
-    RND --> F
-    F --> R["return Path"]
-```
+$$
+R(S,U)=|S\cap U|.
+$$
 
-#### Internal Interfaces (Optional)
+| Observed set | Already known | Reward |
+| --- | --- | ---: |
+| {A, B, C} | {A} | 2 |
+| {A, B} | {A, B} | 0 |
+| {C} | {A, B} | 1 |
+| Empty | Any | 0 |
+
+One class counts at most once per path. The sum of recorded discoveries, including any retained before interruptions, equals the increase in distinct classes. Learn the **whole set** so past observations can be scored against the current primary's unseen classes. Storing only the original reward would lose this information.
+
+**Outcome distribution.** For each context and length $L$, group paths by their last operation. A suffix $s$ can split into children $(t,)+s$ by the preceding unused operation. A branch ending in `NARROW` may distinguish `TRANSPOSE → NARROW` from `CLONE → NARROW` and split either child independently. Depth $L$ identifies one ordered path.
+
+For backward parameter budget $P$, the first complete parameter tuple costs $L$ steps. Each additional tuple needs at least one new step and can yield at most one validated group. Thus the support bound is
+
+$$
+M=\min(K,\max(0,P-L+1)),\qquad
+\Omega=\{S\subseteq\mathcal C: |S|\le M\}.
+$$
+
+If $M=0$, only the empty set is possible. Its probability and pooled evidence are one, and the score is zero. Otherwise set $\alpha_{\varnothing}=1$. Give all nonempty outcomes together unit prior mass, distributed by a truncated geometric size law and uniformly within size $j$.
+
+$$
+w_j=\frac{2^{-j}}{1-2^{-M}},\qquad
+\alpha_S=\frac{w_j}{\binom K j},\qquad j=|S|\in\{1,\ldots,M\}.
+$$
+
+Since $\sum_{j=1}^M 2^{-j}=1-2^{-M}$, the total concentration is two. This initial research prior gives an unobserved node probability $1/2$ of a nonempty outcome. For suffix $s$, let $n_{s,S}$ count completed searches yielding exactly $S$. Multiplying the Dirichlet prior by the ordered categorical likelihood gives
+
+$$
+p(\boldsymbol\theta_s\mid D_s)\propto
+\prod_{S\in\Omega}\theta_{s,S}^{\alpha_S-1+n_{s,S}},
+\qquad
+\boldsymbol\theta_s\mid D_s\sim
+\operatorname{Dirichlet}(\boldsymbol\alpha+\boldsymbol n_s).
+$$
+
+Store only positive counts keyed by canonical sets. Two classes found together contribute **one** likelihood factor. Keep empty observations as their own category.
+
+**Sampling expected gain without enumerating subsets.** Sum category probabilities within each reward bin. Independent unit-rate Gamma variables sum to a Gamma variable with summed shape, and normalizing by their total gives the [Dirichlet aggregation property](https://vannevar.ece.uw.edu/techsite/papers/documents/UWEETR-2010-0006.pdf). Thus
+
+$$
+\beta_r=\sum_{S:\,|S\cap U|=r}(\alpha_S+n_{s,S}),\qquad
+\boldsymbol q\mid D_s,U\sim\operatorname{Dirichlet}(\boldsymbol\beta),
+\qquad \operatorname{score}(s)=\sum_r r q_r.
+$$
+
+Among uniformly chosen size-$j$ sets the number of unseen classes is hypergeometric. With $u=|U|$ and out-of-range binomial coefficients zero,
+
+$$
+\begin{aligned}
+\Pr(R=r\mid |S|=j)
+&=\frac{\binom u r\binom{K-u}{j-r}}{\binom K j},\\
+\beta_r&=\mathbf 1_{\{r=0\}}+
+\sum_{j=1}^{M}w_j\Pr(R=r\mid |S|=j)\\
+&\quad+\sum_{S:\,n_{s,S}>0}n_{s,S}\mathbf 1_{\{|S\cap U|=r\}}.
+\end{aligned}
+$$
+
+Compute prior bins with `math.comb` for $0\le r\le\min(M,u)$, then add sparse counts using the **current** $U$. Do not enumerate $2^K$ sets. Verify $\sum_r\beta_r=2+\sum_S n_{s,S}$ when $M>0$. Omit impossible bins, draw independent `gammavariate(beta_r, 1.0)` in increasing reward order and normalize to sample the expected gain. If only zero gain is possible, including $U=\varnothing$, return zero directly.
+
+**Worked example.** For $K=4$, $M=2$ and $U=\{2,3\}$, each singleton has mass $1/6$ and each pair $1/18$. Prior bins for gains 0, 1 and 2 are $(25/18,5/9,1/18)$. Three historical outcomes $\varnothing,\{1,2\},\{2,3\}$ add one to each bin. The posterior has $\boldsymbol\beta=(43/18,14/9,19/18)$ and mean gain $(14/9+2\cdot19/18)/5=11/15$. Thompson sampling draws a score from the posterior instead of always using this mean.
+
+**Adaptive depth.** Compare pooling this suffix with modeling its children separately, using full sets even when the current reward bins coincide. With $B$ the multivariate beta function, $a=\sum_S\alpha_S$ and $n=\sum_S n_{s,S}$, integrate the ordered categorical likelihood against its prior. The pooled marginal likelihood is
+
+$$
+M_s=\frac{B(\boldsymbol\alpha+\boldsymbol n_s)}{B(\boldsymbol\alpha)}
+=\frac{\Gamma(a)}{\Gamma(a+n)}
+\prod_{S:\,n_{s,S}>0}\frac{\Gamma(\alpha_S+n_{s,S})}{\Gamma(\alpha_S)}.
+$$
+
+Counts summarize the same ordered observations under both hypotheses. There is no multinomial count coefficient. Adapt the model-averaging recursion of [Bayesian Context Trees](https://academic.oup.com/jrsssb/article/84/4/1287/7073257) to the suffixes of the chosen paths. At an internal node the prior probability of stopping is $\rho=1/2$. Conditional independence of the child models gives
+
+$$
+Z_s=\rho M_s+(1-\rho)\prod_{u\in\mathrm{children}(s)} Z_u,\qquad
+P(\mathrm{split}\mid D_s)=
+\frac{(1-\rho)\prod_u Z_u}{Z_s}.
+$$
+
+At depth $L$, force a stop and set $Z_s=M_s$. At an unobserved node $M_s=Z_s=1$ so a possible split initially has probability $1/2$. Unvisited children contribute a factor of one. A suffix with only one possible continuation may be collapsed to that child. On each learnable result increment one category count at each suffix of the actual path, then update the affected evidence bottom-up. These are alternative factorizations of the same observation. Each sampled tree uses exactly one terminal distribution per path.
+
+Evaluate log marginal likelihoods with `math.lgamma`. Sum log child evidences and combine weighted alternatives by subtracting their maximum in a two-term log-sum-exp. Sample splits from the resulting conditional probabilities. In fixed-depth runs, force splits until depth $1$, $\min(2,L)$ or $L$ respectively, then force a stop. Keep the same set prior and sampling rules.
+
+**Numerical check.** For $K=M=1$ the two outcomes are the singleton and the empty set with prior `(1, 1)`. Take two terminal children, equal prior split odds and four observations per child. The marginal of an ordered binary sequence with $u$ successes and $v$ failures is $u!v!/(u+v+1)!$.
+
+| Child observations | Pooled evidence | Split evidence | Posterior split probability |
+| --- | --- | --- | --- |
+| 4 successes in each | `1/9` | `1/25` | `9/34 ≈ 26.47%` |
+| 4 successes in one, 4 failures in the other | `1/630` | `1/25` | `126/131 ≈ 96.18%` |
+
+**Thompson sampling.** Repeat these steps after each committed observation.
+
+1. For each allowed length $L$ and final operation $t$ with positive unseen count, sample one unseen path uniformly inside that suffix block using D1.2's rank procedure. Use a separate stream per `(L, t)`. Take its transformation set and enumerate all unseen permutations of that set ending in $t$, including the sampled path.
+2. Starting at the final operation, draw stop or split from the node posterior. On a split follow the candidate's preceding operation. Cache the decision by node for this round. Draw a single expected-gain score at each sampled leaf, shared by every candidate reaching it. Sample unvisited branches lazily from the prior.
+3. Among maximum-score paths, determine both the first in seeded order and the first after maximizing potential forward gain with that same seeded order. With `coverage_guidance=True` choose the latter. With `False` use the seeded winner directly and calculate the alternative solely for diagnostics, without changing any draw or state. This also resolves all-zero scores. Return `TargetProposal(spec, path, guidance)`. Both modes use `guided=True` and issue the complete path directly.
+4. Record the number tied at the maximum and the two winners only on issue. Guidance **changed the choice** when enabled and the winners differ. Report this count and its fraction of issued Bandit paths, plus the number with a maximum-score tie. In the disabled arm report zero actual changes and label differing winners as counterfactual. Zero denominators give N/A.
+
+For 40 types and maximum length 5, the number of possible ordered paths is $\sum_{L=1}^5 40!/(40-L)!=81{,}215{,}200$. Each nonempty `(L, t)` block contributes at most $(L-1)!$ candidates, giving an upper bound of $40(1+1+2+6+24)=1{,}360$ scored orderings per round. The sampled candidate set approximates selection over the entire path space. No full suffix tree or list of all paths is required.
+
+### D2 — Issuing paths (FR-2)
+
+- Reject a second `next_path()` while `_pending` is set. Check the path budget and exhaustion before proposing. If a strategy supplies an explicit path, issue it directly and discard the target after this decision. This covers Random and Bandit.
+- For a set-only proposal in guided mode, take the best unseen ordering and retain the set while the next ordering has positive forward gain and the per-target cap allows it. A fresh eligible set yields at least one path even at zero gain. A fresh proposal can revisit a set with unseen orderings.
+- `paths_for` enumerates permutations of a canonical set, filters seen paths, and ranks by gain and a seeded shuffle of the canonical ordering list. Fetch the forward requirements once per round. At length $L$, scoring costs $O(L!\,L^2)$ plus $O(L!\log(L!))$ for sorting and $O(k^2)$ for the requirements. A set produces at most 120 permutations. All six permutations of three types may remain useful after partial failures.
+- Store the issued path in `_pending` and append its Bandit decision, if any, exactly once. The single pending reservation and committed path count enforce the budget. No ranking or preview consumes budget. A final call returns `None` once no additional path can be issued.
+
+### D3 — Committing results (FR-3)
+
+1. Verify `_pending`, trace, payload, branch cost against `ctx.parameter_budget` and the candidate count. At most `max(0, P - L + 1)` candidates can validate. Only the distinct class count is further capped by `K`. Invalid input leaves the reservation, tracker and strategy unchanged. Snapshot `tracker.seen_classes()` before committing.
+2. Call `tracker.record_path(result)` once. Use its ordered decisions to form the set of all observed classes. Count the set difference from the snapshot. This equals the sum of `is_new_class` flags. Keep every candidate with `is_new`, in order.
+3. Clear `_pending` and call `strategy.observe(ctx, obs)` once with the updated tracker, the complete set, the pre-commit gain and the termination evidence. On normal completion the Bandit increments one set count at each suffix. On interruption it leaves all learning state untouched. If feedback raises, wrap the cause in `ObservationError` with the already retained tuple. Leave the path committed, stop this search and quarantine the affected strategy state. Never repeat the report.
+4. Return the retained groups, including those before an interruption. The engine saves one replay record per retained group and keeps attempt evidence for all other candidates. Apply this same handoff to `ObservationError.retained` and expose the integration error separately.
+
+## End-to-end example
 
 ```python
-class PathExplorer:  # (continued)
-    _pending: Path | None = (
-        None  # the path last returned by next_path and not yet reported
-    )
-    _target: PathSpec | None = None  # the current target when guided
-    _taken: int = 0  # paths taken from _target
+strategy = BanditStrategy(seed=0)  # one worker, shared across eligible primaries
+explorer = PathExplorer(
+    inspect_tensor(a, references=refs),
+    transforms,
+    strategy,
+    seed=primary_seed,
+    max_length=5,
+    path_budget=256,
+)
+kept = []
+records = []
+while (path := explorer.next_path()) is not None:
+    result = execute_path(a, path, references=refs, parameter_budget=32)
+    retained = explorer.report(result)
+    kept.extend((path, c.attempt_index, c.params) for c in retained)
+    records.append((path, result.attempts, result.termination))
+summary = explorer.tracker.report()
+assert summary.paths_attempted == len(records) <= 256
+assert summary.unique_representations == len(kept)
 ```
 
-### D3 — [Report Result]
+## Acceptance and experiments
 
-**Related Requirements:** FR-3
+| Requirement | Scenario and expected observation |
+| --- | --- |
+| FR-0 | Lengths 1 and 5 are valid. Reject 0 and 6 at configuration. With two allowed types cap at 2. A scalar permits singletons only. An empty input produces no path. |
+| FR-1 | For two types and maximum length 2, the four ranks map bijectively to the two singletons and two ordered pairs. Once one path is seen the remaining ranks map to exactly three paths. Verify this for every possible seen subset. |
+| FR-1 | For small vocabularies compare Greedy's pruned results with exhaustive scoring under identical tie order. Repeated previews and independent processes with the same history must agree. |
+| FR-1 | Compare sparse bins against direct enumeration for every unseen subset of a four-label alphabet and every bound from 0 to 4. Check the worked example, cold start, both split probabilities and shared leaf draws. Changing the primary can change gain for the same set. |
+| FR-1 | Force depths 1, 2 and full on lengths 1 through 5. On tied scores with different winners, only enabled guidance selects by gain. With a unique best score both choose it. Previews never count. |
+| FR-2 | At a budget of one, return exactly one path and require its report before terminating. No path can recur. An execution that never entered forward contributes no forward coverage. |
+| FR-3 | Two offsets from `NARROW` yield two groups and one class-set observation. Duplicate keys add no group. A new key of a seen class is retained. Malformed reports cause no partial write. A failing `observe` leaves all retained groups accessible and the path committed exactly once. |
+| FR-3 | With a normal budget stop, learn the empty or nonempty set once. With a later crash, retain earlier new keys, advance seen classes and leave all posterior counts unchanged. |
 
-#### Data Structures and Algorithms (Optional)
+**Research assumptions.** The suffix model treats eligible outcomes within a pooled group as conditionally exchangeable. Prefix interactions, finite sampling without replacement, configuration changes and censoring of crashes can violate this approximation. The prior reserves some mass for infeasible classes. Neither the posterior nor the numerical check establishes search superiority or causality of a particular operation.
 
-Report and validates every argument before writing anything, so a `ValueError` leaves the tracker and the strategy unchanged. It clears `_pending` before calling strategy.observe, so if the strategy raises, the result stays recorded, the explorer can continue, and the exception propagates to the caller.
-
-#### Execution Flow
-
-```mermaid
-flowchart LR
-A["report()"] --> B{"arguments valid?"}
-B -- no --> X["raise ValueError"]
-B -- yes --> C["tracker.record_path"]
-C --> D{"succeeded?"}
-D -- yes --> E["tracker.add_representation"]
-D -- no --> F["clear _pending"]
-E --> F
-F --> G["strategy.observe"]
-G --> R["return is_new or False"]
-```
-
-## References (Optional)
-
-- Large Language Models Are Zero-Shot Fuzzers: Fuzzing Deep-Learning Libraries via Large Language Models (TitanFuzz, ISSTA 2023) → TitanFuzz picks one mutation operator per step by Thompson sampling over arms that start at Beta(1, 1), rewarding programs that are valid and unique. D1.2 follows this Beta–Thompson sampling approach, but picks a set of transformations per context and rewards new representation classes.
-- Thompson Sampling for Combinatorial Semi-Bandits (Wang & Chen, ICML 2018) → the combinatorial Thompson sampling that D1.2 follows: sample every arm, then pick the best set. It assumes an observed outcome for each chosen arm; D1.2 simplifies this by crediting the path's single reward to every transformation in it, except that a failure with a known `failed_step` is charged to that step only.
-- Introduction to Software Testing, 2nd ed. (Ammann & Offutt, Cambridge University Press, 2017) → node and edge coverage as test requirements (Chapter 7, Graph Coverage), used by the ordering in D2.
-- COMET: Coverage-guided Model Generation For Deep Learning Library Testing (TOSEM 2023) → its layer sequence coverage counts adjacent pairs of layers, where one layer's output feeds the next; D2 applies the same idea to adjacent transformations as "edge" requirements.
-- A Survey of Combinatorial Testing (Nie & Leung, ACM Computing Surveys 2011) → combinatorial interaction testing, which requires interactions of factors to appear in some test; D1.1's "pair" requirements apply the 2-way case to which transformations appear together in a path.
+**Ablations.** Use the [seven RQ3 configurations](milestone.md#rq3--search-strategy-and-coverage-guidance) and report classes per primary against issued paths. Match corpus, order, worker assignment, vocabulary, budgets, parameter policy and seeds. Reset learned state between independent runs. In separate sensitivity analyses vary the prior mass on the empty outcome and the geometric decay, renormalizing each size law. Report yield, coverage, guidance effect, runtime, censored outcomes and early exhaustion across seeds. Keep these analyses separate from the primary comparison.
