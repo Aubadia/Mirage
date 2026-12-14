@@ -16,12 +16,14 @@ Read [the architecture specification](specs/architecture.md) and the relevant co
 
 Spec-Anchored is a form of Spec-Driven Development (SDD) that uses the approved specifications as the shared source of truth for engineers and agents. Before development, agree on requirements, design, and expected behavior. During development, the agent implements the approved specifications while engineers review, make decisions, and verify the work. After development, keep the specifications and code in sync through reviewed changes.
 
-Maintain one pair of specifications per component in both Notion and the repository. Use the same component name in both places. In Notion, the component page can contain both sections. In the repository, keep `requirement.md` and `design.md` together under the component's directory in `specs/`. A pair can cover multiple implementation files.
+Maintain one specification per component in both Notion and the repository. Use the component name as the Notion page title and store the corresponding file directly under `spec/` as `spec/<component-name>.md`. A specification may cover multiple implementation files.
 
-- `requirement.md` defines the component's purpose, observable behavior, and acceptance criteria. Give functional requirements stable IDs such as `FR-1`. Document public interfaces with type annotations and docstrings, including preconditions, return values, and expected exceptions where applicable. Include relevant constraints, invariants, and an end-to-end example.
-- `design.md` defines the technical design and implementation approach. Document the execution flow and relate design decisions to the applicable requirement IDs. Include data structures, algorithms, internal interfaces, and dependencies where they clarify the implementation.
-- Humans lead and author the specifications. Agents may review human-authored drafts and flag gaps or inconsistencies. Specification authorship and approval belong to humans.
-- Before each implementation task, verify that both corresponding files exist in `specs/` for every affected component, have passed human review, and reflect the approved specifications in Notion. Surface missing or conflicting specifications with the affected behavior and files. Resolve those issues through human review before implementing the affected behavior.
+The headings **Requirements** and **Design** are optional. When either heading appears, interpret that section according to the corresponding definition below. If either or both headings are absent, read the specification as written. Do not flag a missing heading as a gap or require the content to be split into separate sections.
+
+- **Requirements** define the component's purpose, observable behavior, and acceptance criteria. Give functional requirements stable IDs such as `FR-1`. Document public interfaces with type annotations and docstrings, including preconditions, return values, and expected exceptions where applicable. Include relevant constraints, invariants, and an end-to-end example.
+- **Design** describes the technical approach and execution flow. Link design decisions to the applicable requirement IDs. Include data structures, algorithms, internal interfaces, and dependencies where they clarify the implementation.
+- **Humans author and approve specifications.** Agents may review human-authored drafts and flag gaps or inconsistencies.
+- **Before each implementation task**, verify that every affected component has a file at `spec/<component-name>.md`, that it has passed human review, and that it matches the approved specification in Notion. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
 
 ## Development Workflow
 
