@@ -41,18 +41,16 @@ flowchart TD
     init["Path Explorer<br/>Register original key and class"]
     more{"Budget left and<br/>unseen paths?"}
     choose["Path Explorer<br/>Choose one ordered path"]
-    run["Transformation Registry<br/>Build and validate B"]
-    record["Coverage and Deduplication<br/>Record attempts and state"]
-    learn["Path Explorer<br/>Update strategy once"]
-    keep{"Successful result<br/>with a new key?"}
-    save["Engine<br/>Keep group and replay data"]
-    done["Return groups and coverage report"]
+    run["Transformation Registry<br/>Search all branches within budget"]
+    record["Coverage and Deduplication<br/>Record path once, classify each candidate"]
+    learn["Path Explorer<br/>Learn one class set on normal completion"]
+    save["Engine<br/>Keep every new key and its group"]
+    done["Return groups, replay records and report"]
 
     start --> init --> more
     more -->|Yes| choose --> run
-    run -->|"One ExecutionResult"| record --> learn --> keep
-    keep -->|Yes| save --> more
-    keep -->|No| more
+    run -->|"One result, zero or more groups"| record --> learn --> save
+    save --> more
     more -->|No| done
     classDef explorer fill:#e7f0ff,stroke:#285994,color:#102f50
     classDef registry fill:#fff1d6,stroke:#a96814,color:#522e04
@@ -64,36 +62,37 @@ flowchart TD
     class start state
 ```
 
-The engine drives this loop. It groups named input positions by storage and coalesces repeated references to the same object. Each distinct primary gets its own explorer and tracker. Other members of its group participate in validation and replay. Unrelated groups retain their original semantics. Preflight exclusions are recorded before path selection.
+The engine drives this loop. It groups named input positions by storage and coalesces repeated references to the same object. A fresh explorer and tracker serve each original case, device and distinct primary. Other members of its group participate in validation and replay. Unrelated groups retain their original semantics. Preflight exclusions are recorded before path selection.
 
-The default experiment permits 256 paths per primary and 32 backward parameter branches per path. The explorer defaults to length 3 and supports lengths through 5. A failed path spends one path slot. A successful path can return a key already found by another path. The tracker still records that execution. A new **key** decides retention, while the number of new **classes** measures the strategy's objective.
+The Explorer defaults to maximum length 3, and the [milestone](milestone.md#fr-1--baseline-adapter) uses 5, the common upper bound. Default budgets allow 256 paths per primary and 32 backward choices per path. Each issued path costs one path slot. A path can produce several keys from the same class. Each **new key** retains a group for API eligibility checks. The number of **new classes** measures discovery. The strategy sees all observed classes together. A crash keeps prior validated groups and coverage but excludes that path from learning.
 
 ## 3. How one path preserves values
 
 **Input** — A primary `A`, its references and a forward path, here `NARROW → TRANSPOSE`.
 
-**Output** — The first valid group and concrete parameters, or structured failure evidence.
+**Output** — One `ExecutionResult` with the ordered validated groups, concrete parameters, traces and termination reason.
 
 ```mermaid
 flowchart TD
-    a["A • original values"]
-    back["1. Backward construction<br/>TRANSPOSE then NARROW"]
-    prep["2. Source preparation<br/>C′ = C.contiguous()"]
-    fwd["3. Forward execution<br/>NARROW then TRANSPOSE"]
-    check["4. Rebuild related views<br/>Inspect and validate B"]
-    valid{"Valid result?"}
-    retry{"Another branch<br/>within budget?"}
-    ok["Return B, its state and the trace"]
-    fail["Return failure and the trace"]
-    a --> back --> prep --> fwd --> check --> valid
-    valid -->|Yes| ok
-    valid -->|No| retry
-    retry -->|Yes| back
-    retry -->|No| fail
+    a["A · Original values"] --> back
+    back["1. Construct preimage C<br/>TRANSPOSE then NARROW"]
+    prep["2. Prepare source<br/>C′ = C.contiguous()"]
+    fwd["3. Execute forward<br/>NARROW then TRANSPOSE"]
+    check["4. Rebuild views<br/>Inspect and validate B"]
+    save["Save this group and its parameters"]
+    retry{"More choices<br/>within budget?"}
+    done["Return all validated groups<br/>and execution evidence"]
+
+    back -->|Complete| prep --> fwd --> check
+    back -->|Infeasible| retry
+    check -->|Valid| save --> retry
+    check -->|Rejected| retry
+    retry -->|Yes, backtrack| back
+    retry -->|No| done
     classDef backward fill:#e7f0ff,stroke:#285994,color:#102f50
     classDef forward fill:#dff6ea,stroke:#267554,color:#0e4932
     class back backward
-    class fwd forward
+    class fwd,save forward
 ```
 
 Each step of backward construction chooses parameters for a forward operation. An infeasible branch at any stage goes directly to the retry decision. The Registry resumes at the nearest remaining choice. An unexpected crash ends the path. Only reached steps appear in the trace.
@@ -113,7 +112,7 @@ The two transposes restore the logical rows. The contiguous copy between them ch
 
 **Input** — One eligible group and the primary's search configuration.
 
-**Output** — One report per issued path and one retention decision per report.
+**Output** — One report per issued path and one retention decision per validated candidate.
 
 ```mermaid
 sequenceDiagram
@@ -125,34 +124,31 @@ sequenceDiagram
     M->>S: Inspect original group
     S-->>M: Original states and relationships
     M->>E: Initialize for primary A
-    E->>C: Register A
+    E->>C: register_original(state)
     loop While budget and paths remain
         M->>E: next_path()
         E->>C: Read unseen counts and coverage
         C-->>E: Search evidence
         E-->>M: Ordered path
-        M->>R: execute_path(A, path, references=refs)
-        loop Until valid or search ends
-            R->>R: Construct and run candidate
+        M->>R: execute_path(A, path, references=refs, parameter_budget=P)
+        loop Until exhaustion or interruption
+            R->>R: Try next branch in DFS order
             opt Candidate group reconstructed
                 R->>S: Inspect candidate group
                 S-->>R: States and relationships
                 R->>R: Validate values, aliases and key
             end
         end
-        R-->>M: ExecutionResult
+        R-->>M: ExecutionResult with all candidates
         M->>E: report(result)
-        E->>C: record_path(result)
-        opt Successful path
-            E->>C: add_representation(state, path)
-            C-->>E: New key? New class?
-        end
-        E->>E: strategy.observe once
-        E-->>M: Keep or discard
+        E->>C: Read seen classes, then record_path(result)
+        C-->>E: Key and class decisions in attempt order
+        E->>E: strategy.observe once, skip learning if interrupted
+        E-->>M: All new-key groups
     end
 ```
 
-The Registry supplies the inspected final state in `ExecutionResult`. The engine and tracker reuse that state. The explorer never runs transformations. Its strategy has read-only access to the tracker. When `next_path()` returns `None`, the engine stops without reporting another path.
+The Registry supplies each inspected final state in `ExecutionResult.candidates`. The engine and tracker reuse it. The explorer never runs transformations. Its strategy has read-only access to the tracker. When `next_path()` returns `None`, the engine stops without reporting another path.
 
 ## Shared Contracts
 
@@ -162,16 +158,19 @@ Put shared declarations and pure representation functions in a common module tha
 | --- | --- | --- |
 | `RepresentationState`, `TensorRelationship` | [State Model FR-1](tensor_representation_state_model.md#fr-1--representation-state-inspection) | Registry validates states. Explorer derives context. Coverage fingerprints states. |
 | `TransformationType`, `PathSpec`, `Path` | [State Model FR-2 and FR-3](tensor_representation_state_model.md#fr-2--transformation-vocabulary) | Explorer chooses a set and ordering. Registry and Coverage use the same forward indices. |
-| `PathParams`, `ExecutionPhase`, `StepRecord`, `AttemptRecord`, `FailureInfo`, `PathOutcome`, `ExecutionResult` | [Registry FR-1](transformation_registry.md#fr-1--execute-path) | Engine saves groups and replay evidence. Explorer and Coverage consume the result. |
+| `PathParams`, `ExecutionPhase`, `StepRecord`, `AttemptRecord`, `FailureInfo`, `Termination`, `ValidatedCandidate`, `ExecutionResult` | [Registry FR-1](transformation_registry.md#fr-1--execute-path) | Engine saves groups and replay evidence. Explorer and Coverage consume the result. |
 | `representation_key`, `representation_class`, `RepresentationRecord` | [Coverage FR-2](coverage_and_deduplication.md#fr-2--representation-deduplication) | Pure key calculation shared with Registry. The tracker owns per-primary novelty. |
-| `CoverageRequirement`, `PhaseCoverage`, `CoverageReport` | [Coverage FR-3](coverage_and_deduplication.md#fr-3--coverage-report) | Explorer reads forward requirements. Engine exports both phases. |
-| `CoverageView`, `TargetContext`, `TargetProposal`, `Observation` | [Path Explorer FR-1](path_explorer.md#fr-1--generate-target) | Strategies propose paths and learn from committed results. |
+| `CoverageRequirement`, `PhaseCoverage`, `PathStatistics`, `CoverageReport` | [Coverage FR-3](coverage_and_deduplication.md#fr-3--coverage-report) | Explorer reads forward requirements. Engine exports both phases. |
+| `CoverageView`, `TargetContext`, `TargetProposal`, `GuidanceDecision`, `Observation` | [Path Explorer FR-1](path_explorer.md#fr-1--generate-target) | Strategies propose paths and learn from committed results. |
+| `ObservationError` | [Path Explorer FR-3](path_explorer.md#fr-3--report-result) | The engine recovers retained groups if strategy feedback fails after commit. |
+| `TensorPath`, `MutationConfig`, `MutationResult`, `MutationCase` | [Milestone FR-1](milestone.md#fr-1--baseline-adapter) | Adapter passes all slots and one primary. Engine returns groups, replay records and search evidence. |
+| `DeviceExecutionResult`, `ComparisonRequest`, `RepresentationResult` | [Milestone FR-2](milestone.md#fr-2--representation-oracle) | Adapter supplies the requested device, eligibility and separate execution pairs. Oracle compares snapshots. |
 
 ## Oracle boundary and replay
 
-1. Prepare independent reference and mutated runs from the saved inputs, using an equivalent contiguous reference where possible. Preserve the logical values, named argument structure, `requires_grad` flags and required alias relations. A reference that breaks a required view relation is inapplicable. Confirm that the final inputs reach the target API with the validated representations. Any intervening change invalidates the comparison.
-2. Match program, upstream gradients, RNG state and execution settings. For backward cases, make each distinct differentiable input an independent autograd variable at the API boundary. Rebuild sibling views on shared, gradient-free storage before enabling gradients. Repeated occurrences of one object refer to one variable. Preserve view status when preparing a run. Mark cases requiring an incompatible construction graph or leaf status inapplicable.
-3. Compare corresponding forward observations and vector-Jacobian products with respect to the API inputs using [`torch.autograd.grad`](https://docs.pytorch.org/docs/2.15/generated/torch.autograd.grad.html). For differentiable inputs use `allow_unused=True` and `materialize_grads=False` to distinguish unused gradients from zero tensors. Apply the selected Oracle's numerical and nondeterminism policies. Mutation validation uses exact logical equality independently of these policies.
-4. Save program, original group and slot identities, actual prepared source or reconstruction data, ordered path and parameters, group reconstruction descriptors, observed states, attempts, settings, seeds, framework version, device, dtype, observations and verdict. Replay reconstructs the group and runs the saved parameters directly without an LLM, strategy sampling or parameter search. Recheck values, states and aliases before interpreting a discrepancy. Keep replay separate from search counts.
+1. In the [Centaur experiment](milestone.md#execution-modes), Centaur's corpus and input materialization fill the role of `build` and the original target invocation fills the role of `probe`. The Adapter checks that each eligible group reaches that call intact. In original execution preserve all `requires_grad` flags and reuse device observations for Centaur's cross-device comparison and the same-device forward comparison.
+2. For each same-device comparison prefer a compatible contiguous reference, otherwise use a qualified original with a different key and record the fallback. Match logical inputs, alias relations, program, RNG and execution settings within each pair. Skip comparisons with unverified preconditions.
+3. In a separate gradient execution, enable gradients symmetrically for **all** eligible floating or complex tensor inputs. Rebuild independent variables on gradient-free storage, preserving views and sibling aliases. Repeated occurrences of one object share one variable. Use identical saved cotangents and compare API input VJPs with `torch.autograd.grad`, `allow_unused=True` and `materialize_grads=False`. Keep forward and backward verdicts separate. The [Oracle policy](milestone.md#fr-2--representation-oracle) defines numerical comparison and skips. Registry validation always uses exact logical equality.
+4. Save the program, corpus identity, original inputs and slots, ordered path and selected attempt, parameters, source or reconstruction data, group descriptors, observed states, settings, seeds, framework and device versions, dtype, upstream tensors, observations and verdicts. Replay the selected group directly without an LLM, strategy sampling or parameter search. Recheck values, states and aliases. Keep replay separate from search counts.
 
-**Acceptance example.** For floating inputs with gradients enabled, take `x = [1., 2., 3., 4.]` and `y` sharing the slice `x[1:3]`. Then the probe `x.sum() + y.sum()` has input gradients `[1, 1, 1, 1]` and `[1, 1]` for independent API variables sharing storage. Differentiating through the creation of `y` would count its contribution again in `x`. For `probe(x, x)` using the same sum expression, the one variable receives twos. A replay must reproduce the corresponding identity pattern and observations.
+**Acceptance example.** For floating inputs with gradients enabled and a unit upstream gradient, take `x = [1., 2., 3., 4.]` and `y` sharing the slice `x[1:3]`. Then the probe `x.sum() + y.sum()` has input gradients `[1, 1, 1, 1]` and `[1, 1]` for independent API variables sharing storage. Differentiating through the creation of `y` would count its contribution again in `x`. For `probe(x, x)` using the same sum expression, the one variable receives twos. A replay must reproduce the corresponding identity pattern and observations.

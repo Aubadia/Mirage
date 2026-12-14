@@ -1,6 +1,6 @@
 # Transformation Registry
 
-Given an original primary tensor `A` and an ordered path, construct the first valid result `B` with equal logical values and a different [representation key](coverage_and_deduplication.md#fr-2--representation-deduplication). Reconstruct related inputs together. Never modify the caller's tensors or path. See the [construction example](architecture.md#3-how-one-path-preserves-values) for the roles of `A`, `C`, `C′` and `B`.
+Given an original primary tensor `A` and an ordered path, collect all validated candidates `B` within budget. Each has equal logical values and a different [representation key](coverage_and_deduplication.md#fr-2--representation-deduplication) from `A`. Reconstruct related inputs together. Never modify the caller's tensors or path. See the [construction example](architecture.md#3-how-one-path-preserves-values) for the roles of `A`, `C`, `C′` and `B`.
 
 ## Requirements
 
@@ -16,7 +16,9 @@ import torch
 # Shared Path, TransformationType and RepresentationState come from the State Model.
 Params = Mapping[str, object]
 PathParams = tuple[Params, ...]
-PathOutcome = Literal["succeeded", "failed", "crashed"]
+Termination = Literal[
+    "candidates_exhausted", "budget_exhausted", "resource_limit", "environment", "crashed"
+]
 ExecutionPhase = Literal[
     "backward", "prepare", "forward", "alias_reconstruction", "inspect", "validate"
 ]
@@ -31,7 +33,7 @@ FailureCategory = Literal[
 class FailureInfo:
     """Evidence for an unsuccessful attempt or path."""
 
-    phase: ExecutionPhase
+    phase: ExecutionPhase | None
     category: FailureCategory
     reason: str
     failed_step: int | None = None
@@ -61,19 +63,33 @@ class AttemptRecord:
 
 
 @dataclass(frozen=True)
-class ExecutionResult:
-    """One path decision, after all internal parameter retries."""
+class ValidatedCandidate:
+    """One independent, replayable group. The primary is result_tensor."""
 
-    path: Path
-    outcome: PathOutcome
-    attempts: tuple[AttemptRecord, ...]
-    branches_used: int
-    failure: FailureInfo | None
-    result_tensor: torch.Tensor | None
-    state: RepresentationState | None
-    params: PathParams | None
+    attempt_index: int
+    params: PathParams
+    result_tensor: torch.Tensor
+    state: RepresentationState
     references: Mapping[str, torch.Tensor]
     reference_states: Mapping[str, RepresentationState]
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    """One path in DFS order. Yield and termination are independent."""
+
+    path: Path
+    attempts: tuple[AttemptRecord, ...]
+    branches_used: int
+    candidates: tuple[ValidatedCandidate, ...]
+    termination: Termination
+    trace_complete: bool
+    interruption: FailureInfo | None
+
+    @property
+    def has_success(self) -> bool:
+        """True if any branch produced a validated group, even before an interruption."""
+        return bool(self.candidates)
 
 
 def execute_path(
@@ -83,7 +99,7 @@ def execute_path(
     references: Mapping[str, torch.Tensor] | None = None,
     parameter_budget: int = 32,
 ) -> ExecutionResult:
-    """Search one eligible input group and return the first valid candidate or evidence.
+    """Return every validated group within the path budget and its trace.
 
     references names every other input position in the primary's storage
     group, including repeated occurrences of the primary. Omit for a singleton.
@@ -99,15 +115,21 @@ def execute_path(
 
 The engine checks input eligibility and path validity before issue. Configuration and caller errors propagate as such. Every issued legal path has exactly one result. The Registry has no access to the tracker. A key already found by another path still qualifies if it differs from `A`.
 
-| Outcome | Required evidence |
+Each `ValidatedCandidate` names its successful attempt by a distinct, increasing, zero-based `attempt_index`. Store the complete parameter tuple in forward order, final primary and peer snapshots, and replacements under the original reference names. Reference maps are empty for a singleton. Every successful attempt has `failure=None` and exactly one candidate. Rejections carry their own `FailureInfo`. An empty candidate list is legal for **every** termination.
+
+| `termination` | Evidence and interpretation |
 | --- | --- |
-| `succeeded` | A final successful attempt, `result_tensor`, its inspected `state`, concrete `params` in forward order and replacement references and states under the original names. Both failure fields for the final attempt and result are `None`. |
-| `failed` | A documented rejection or search limit. Include terminal `failure`, all attempts and their individual reasons. No accepted tensor, state or params. Both reference mappings are empty. |
-| `crashed` | An unexpected error in any execution phase. Record exception type, phase, reason and any known index and observations. Use the same empty result fields as for `failed`. Preserve partial evidence even for interrupted execution. |
+| `candidates_exhausted` | No remaining choices in the ordered lists. Normal completion. |
+| `budget_exhausted` | The next backward choice would exceed the limit, or the limit interrupts descent. Normal completion. |
+| `resource_limit` | A recorded safety or resource limit stopped the search. |
+| `environment` | External interruption such as a lost worker. |
+| `crashed` | Unexpected error. Record the phase, exception type, reason and any known index. |
+
+`interruption` is `None` on normal completion. Otherwise it gives the cause (category `resource_limit`, `environment` or `unexpected` respectively). Preserve the available trace, including incomplete attempts. Checkpoint validated groups and their direct replay data before trying another branch. A caller recovering an interrupted worker can report only the evidence that survived. Set `trace_complete=False` when some work may be missing. Only an interruption can have an incomplete trace, and only its unobserved phase may be `None`. Count the issued path even if no step survived. Report only witnessed work and complete validated groups.
 
 `failed_step` is a zero-based **forward path index** only for a known failing operation in backward or forward execution. It is `None` for other phases or missing evidence. Classify an exception by the operation and its documented preconditions. An unexpected `ValueError` can be a crash. A known unsupported device or shape can produce a normal rejection. A crash alone cannot establish a framework defect.
 
-An infeasible candidate, incompatible alias mapping or rejected result permits another branch. End the path on an unexpected error, interruption, or resource limit. Use `failed` with `environment` or `resource_limit` for known external interruptions or safety limits. Keep such outcomes separate from ordinary search failures in strategy feedback. The engine records preflight exclusions separately from issued paths.
+An infeasible candidate, incompatible alias mapping or rejected result permits another branch. Stop immediately on interruption. Earlier independently replayable groups still go through deduplication and API eligibility checks. The [Explorer](path_explorer.md#fr-3--report-result) excludes the **entire** interrupted path from posterior updates.
 
 ### FR-2 — Backward construction
 
@@ -138,7 +160,7 @@ def backward_construct(
 ) -> Iterator[tuple[torch.Tensor, PathParams]]:
     """Yield complete preimages and forward-ordered parameters in DFS order.
 
-    Resume at the next choice when a yielded candidate is rejected.
+    Resume at the next choice after either acceptance or rejection.
     Stop on exhaustion or the branch limit, retaining the reason in the
     execution trace. Input errors follow execute_path.
     """
@@ -190,7 +212,7 @@ def validate_result(
 
     Return True for equal logical values, equal requires_grad and a
     different representation_key. Raise TypeError for wrong argument types.
-    Group validation is also required before accepting the path.
+    Group validation is also required before accepting this candidate.
     """
     ...
 ```
@@ -200,16 +222,16 @@ Use the same pure `representation_key` as Coverage. Compare these properties wit
 - Require the same shape, dtype, device and `requires_grad`. Preserve original inputs, including their gradients and aliases.
 - Compare logical elements after resolving lazy conjugate and negative bits on temporary values. Retain the untouched flags in the state. Integers and booleans must match exactly.
 - Compare finite floating values exactly, including the sign of zero. Infinities must have the same sign. NaNs match only at corresponding positions, regardless of payload. For complex values apply all rules independently to the real and imaginary components.
-- Require a different key only for the primary. Validate the group's full alias partition and identity relationships. Unknown required properties cannot establish success.
+- Require a different key only for the primary. Preserve object identities and storage relations. For groups with multiple distinct objects, validate the full byte partition. A single distinct object may change internal overlap if permitted by the API. Unknown required properties cannot establish success.
 
 ## Design
 
 ### Search and execution trace (FR-1 to FR-5)
 
 1. Snapshot the group and initialize a depth-first search at the last index. A backward step starts when its operation is consulted for candidates. An empty list records `no_candidates` with `params=None` and costs no branch. Each actual call to `construct_preimage` costs exactly one branch, including rejected calls.
-2. Descend on each legal choice. At a complete preimage run preparation, forward execution, joint reconstruction, inspection and validation. Finish processing a candidate whose final backward choice spends the last available unit. Save and return immediately on success.
-3. On a recoverable failure, record one terminal branch and backtrack to the nearest untried choice. Reuse the still-valid backward ancestry. Exhaustion of the finite lists yields `candidates_exhausted`. If an untried choice remains but no unit remains, return `budget_exhausted`. Neither proves that the transformation sequence is impossible. The path-level failure carries the last reached phase and a reason for stopping. The attempt retains the causal failure.
-4. Append phases in actual order. A backward trace runs from index `L - 1` downwards, a forward trace from 0 upwards. Include the entered failing step with no `after` state if no observation exists. Record preparation, group and validation failures without adding transformation indices. A candidate's final state is the same snapshot used by `ExecutionResult.state` on success.
+2. Descend on each legal choice. At a complete preimage run preparation, forward execution, joint reconstruction, inspection and validation, including when the last unit paid for that preimage. Accept at most one group per distinct complete parameter tuple. Save the first valid peer placement. Freeze the candidate and its reconstruction data so later branches and API calls cannot change them.
+3. After **either** acceptance or recoverable rejection, close the attempt and resume at the nearest untried choice. Reuse the valid backward ancestry. Return all candidates together with the termination and attempts when the search ends. Neither normal stop proves that the transformation sequence is impossible.
+4. Append phases in actual order. A backward trace runs from index `L - 1` downwards, a forward trace from 0 upwards. Include the entered failing step with no `after` state if no observation exists. Record preparation, group and validation failures without adding transformation indices. A successful attempt's `candidate_state` is the same snapshot as its `ValidatedCandidate.state`.
 5. `shared_prefix` counts initial backward records inherited from the immediately preceding branch, zero for the first branch. Inherited records must be identical and successful. Count only newly tried parameters toward `branches_used`. Forward runs always start from their own prepared source. Missing trace evidence remains missing. Coverage never infers visits from the reported failure index.
 
 If the limit interrupts a partial preimage, close the attempt with `budget_exhausted` and `failed_step=None`. On `(NARROW, TRANSPOSE)` with a budget of one, a successful first backward choice for `TRANSPOSE` consumes the last unit. When `NARROW` would require another choice, record only `TRANSPOSE`, one branch and no forward calls. Do not enter the next operation after the limit. Exhaustion takes precedence only if the explored candidate lists already prove there is no untried work.
@@ -223,14 +245,14 @@ The engine supplies all named occurrences in a same-device, same-dtype strided s
 1. Bind every occurrence of one object to one replacement. For a single distinct object, retain the forward result, allowing internal overlap changes where the API permits them.
 2. For multiple objects, fix the primary's candidate shape, stride, offset and representation. For each logical index, map its old storage position to the new position. Maintain both directions. Reject any split or merge of positions. Use the [State Model byte partition](tensor_representation_state_model.md#preserving-relationships-fr-1) for verification.
 3. Place the other views in stable name order. For each logical index `i` their new element position must have the form `offset + dot(i, stride)`. Existing mappings give equalities and distinct positions must stay distinct. For a storage limit of `S` elements, keep an empty view's original descriptor if its offset is in `[0, S]`, otherwise reject that placement. For nonempty views, try the original descriptor first if it fits. Then enumerate offsets and strides on nonsingleton axes in `[0, S)` in lexicographic order, skipping duplicates and positions outside the storage. Preserve singleton strides. Prune by bounds and known equalities. Backtrack across peers on conflicts. Record the storage and work limits and report a resource limit if interrupted.
-4. Build a fresh backing store large enough for all chosen descriptors, preserving required pinning, view flags and lazy bits. Use consistent physical values for each occupied cell, accounting for the logical transforms on every view. Reject conflicting writes. Recreate the primary with its observed representation intact and the other members as required. Prepare independent input gradients as specified at the [Oracle boundary](architecture.md#oracle-boundary-and-replay).
+4. Build a fresh backing store large enough for all chosen descriptors, preserving required pinning, view flags and lazy bits. Use consistent physical values for each occupied cell, accounting for the logical transforms on every view. Reject conflicting writes. Recreate the primary with its observed representation intact and the other members as required. Preserve the original gradient flags. The Adapter prepares separate variables for the gradient experiment at the [Oracle boundary](architecture.md#oracle-boundary-and-replay).
 5. Inspect the actual replacements, verify unchanged primary layout through reconstruction, and recheck all logical values and byte equivalences. If no descriptor works within the supported domain, reject this branch. Save slot identities, group storage data or reconstruction instructions, descriptors and flags for direct replay.
 
 The alias search uses the experiment’s recorded storage and work limits. The parameter counter charges only backward choices. Record both costs in experiment evidence.
 
 ### Direct replay (FR-1, FR-4, FR-5)
 
-The engine saves the primary slot, original storage group, `result.params` and final group descriptors. Preserve enough data to reconstruct parameters such as `other` without live Python references. Starting with the saved group, apply `construct_preimage` in descending index order with `result.params[i]`, then prepare the source. A saved prepared source can replace those two steps. Run `execute_forward` once, restore peer views from their saved descriptors and revalidate the resulting group. Do not call `candidate_params` or retry a different mapping on a mismatch. Report the mismatch with the observed states and keep the original record intact.
+For each first-seen key the engine saves the primary slot, original group, path, `candidate.attempt_index`, `candidate.params` and final group descriptors. Preserve enough data to reconstruct parameters such as `other` without live Python references. Starting with the saved group, apply `construct_preimage` in descending index order with `candidate.params[i]`, then prepare the source. A saved prepared source can replace those two steps. Run `execute_forward` once, restore peer views from their saved descriptors and revalidate the resulting group. Do not call `candidate_params` or retry a different mapping on a mismatch. Report the mismatch with the observed states and keep the original record intact. Duplicate keys keep their attempt evidence and point to the first retained record.
 
 ### Transformation table
 
@@ -282,25 +304,26 @@ Each row describes one operation. `Y` is its desired logical output during backw
 ## Invariants and end-to-end example
 
 - **INV-1 (FR-1 to FR-5).** Keep the original inputs and path unchanged across every retry.
-- **INV-2 (FR-5).** A successful group satisfies exact logical equality and the required alias partition.
+- **INV-2 (FR-5).** A successful group satisfies exact logical equality, object identity relationships and the byte partition required for distinct views.
 - **INV-3 (FR-5).** The validated primary key differs from the original key.
 - **INV-4 (FR-2, FR-4).** Forward and replay use the selected backward parameters in forward order.
 
-For `NARROW`, fix this example's candidate list to `dim=0`, `length=2`, `input_shape=(4, 3)` and successive starts 0, 1, 2. The original is a view, so start 0 changes only storage capacity. The second candidate changes the offset.
+For `NARROW`, fix this example's candidate list to `dim=0`, `length=2`, `input_shape=(4, 3)` and successive starts 0, 1, 2. The original is a view, so start 0 changes only storage capacity. The other starts change the offset and share one new class.
 
 ```python
 a = torch.arange(6, dtype=torch.float32).reshape(2, 3)
 path = (TransformationType.NARROW,)
-result = execute_path(a, path, parameter_budget=2)
-assert result.outcome == "succeeded"
-assert result.branches_used == 2
-assert result.params[0]["start"] == 1
-assert result.state.storage_offset == 3
-assert torch.equal(a, result.result_tensor)
+result = execute_path(a, path, parameter_budget=3)
+assert result.has_success and result.termination == "candidates_exhausted"
+assert result.branches_used == len(result.attempts) == 3
+assert [c.attempt_index for c in result.candidates] == [1, 2]
+assert [c.params[0]["start"] for c in result.candidates] == [1, 2]
+assert [c.state.storage_offset for c in result.candidates] == [3, 6]
+assert all(torch.equal(a, c.result_tensor) for c in result.candidates)
 assert a.storage_offset() == 0
 ```
 
-With budget 1 the result is `failed` with `budget_exhausted` and an attempt ending in `validation_failed`. With only start 0 available, it is `candidates_exhausted`. A known incompatible forward step at index 1 records indices 0 and 1 only. An inspection error after all forward steps retains the full forward trace. Replay uses start 1 directly and must restore the offset, values and view relationships without another search.
+Budget 1 gives no candidates, `budget_exhausted` and one `validation_failed` attempt. Budget 2 gives offset 3 and `budget_exhausted`. With only start 0 available the search exhausts its candidates. A crash inspecting start 2 retains offset 3 and the failed branch's full forward trace. A known incompatible forward step at index 1 of a longer path records indices 0 and 1 only. Replay of start 2 from a completed search must restore offset 6, values and view relationships without trying start 0 or 1.
 
 Additional FR-5 acceptance cases exercise the value check independently of the representation difference.
 
