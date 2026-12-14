@@ -9,10 +9,7 @@ The component aims to construct a tensor with the same logical values but a diff
 ### FR-1 — Execute Path
 
 ```python
-def execute_path(
-    original_tensor: torch.Tensor,
-    path: Path
-) -> torch.Tensor:
+def execute_path(original_tensor: torch.Tensor, path: Path) -> torch.Tensor:
     """
     Construct a tensor with the same logical values
     but a different representation from the original tensor.
@@ -46,9 +43,9 @@ from typing import Any
 
 type PathParams = tuple[dict[str, Any], ...]
 
+
 def backward_construct(
-    original_tensor: torch.Tensor,
-    path: Path
+    original_tensor: torch.Tensor, path: Path
 ) -> tuple[torch.Tensor, PathParams]:
     """
     Construct a preimage tensor by traversing the given
@@ -83,9 +80,7 @@ Input `preimage_tensor` . Return `soure_tensor`.
 #### Interface
 
 ```python
-def prepare_source(
-    preimage_tensor: torch.Tensor
-) -> torch.Tensor:
+def prepare_source(preimage_tensor: torch.Tensor) -> torch.Tensor:
     """
     Apply continuous() to `preimage_tensor`.
 
@@ -109,9 +104,7 @@ Execute the path on a source tensor to obtain the result tensor.
 
 ```python
 def execute_forward(
-    source_tensor: torch.Tensor,
-    path: Path,
-    params: PathParams
+    source_tensor: torch.Tensor, path: Path, params: PathParams
 ) -> torch.Tensor:
     """
     Execute the given path on the source tensor
@@ -141,10 +134,7 @@ Input `result_tensor` and `original_tensor`. Return outcome.
 #### Interface
 
 ```python
-def validate_result(
-    original_tensor: torch.Tensor,
-    result_tensor: torch.Tensor
-) -> bool:
+def validate_result(original_tensor: torch.Tensor, result_tensor: torch.Tensor) -> bool:
     """
     Validate the result tensor.
     Args:
@@ -154,7 +144,7 @@ def validate_result(
     Returns:
         True if:
             1. Both tensors have the same shape, dtype, device, and logical element
-		           values.
+                           values.
             2. Both tensors have different representations.
         False otherwise.
 

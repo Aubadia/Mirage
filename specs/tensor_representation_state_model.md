@@ -70,17 +70,17 @@ class RepresentationState:
 
 ```python
 def inspect_tensor(
-		t: torch.Tensor,
-		*,
-		references: Mapping[str, torch.Tensor] | None = None,
+    t: torch.Tensor,
+    *,
+    references: Mapping[str, torch.Tensor] | None = None,
 ) -> "RepresentationState":
     """Inspect a tensor's representation state.
 
     Args:
         tensor: The tensor to inspect.
         references: Optional named tensors used to inspect relationships between
-						        `tensor` and each reference tensor. (Names identify reference
-						        tensors in the returned state.)
+                                                        `tensor` and each reference tensor. (Names identify reference
+                                                        tensors in the returned state.)
 
     Returns:
         A RepresentationState containing the supported properties of `tensor`.
@@ -89,8 +89,8 @@ def inspect_tensor(
 
     Raises:
         ValueError: If any input tensor falls outside the component's support scope.
-        TypeError: If `tensor` is not a torch.Tensor, or `references` is neither 
-						       None nor a mapping from strings to torch.Tensor objects.
+        TypeError: If `tensor` is not a torch.Tensor, or `references` is neither
+                                                       None nor a mapping from strings to torch.Tensor objects.
     """
     ...
 ```
@@ -141,6 +141,7 @@ The component must define the transformations to support. Only the transformatio
 ```python
 from enum import Enum
 
+
 class TransformationType(str, Enum):
     TRANSPOSE = "transpose"
     PERMUTE = "permute"
@@ -163,8 +164,8 @@ class TransformationType(str, Enum):
 from typing import Protocol, Any
 import torch
 
-class Transformation(Protocol):
 
+class Transformation(Protocol):
     @property
     def transformation_type(self) -> TransformationType:
         """
@@ -172,10 +173,7 @@ class Transformation(Protocol):
         """
         ...
 
-    def candidate_params(
-        self,
-        output_tensor: torch.Tensor
-    ) -> list[dict[str, Any]]:
+    def candidate_params(self, output_tensor: torch.Tensor) -> list[dict[str, Any]]:
         """
         Get the candidate params for backward construction.
         ( For now, a predefined set of candidate parameters for backward construction
@@ -185,20 +183,14 @@ class Transformation(Protocol):
         ...
 
     def construct_preimage(
-        self,
-        output_tensor: torch.Tensor,
-        params: dict[str, Any]
+        self, output_tensor: torch.Tensor, params: dict[str, Any]
     ) -> torch.Tensor:
         """
         Execute a single step of backward construction.
         """
         ...
 
-    def apply(
-        self,
-        input_tensor: torch.Tensor,
-        params: dict[str, Any]
-    ) -> torch.Tensor:
+    def apply(self, input_tensor: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
         """
         Execute a single step of forward execution.
         """
