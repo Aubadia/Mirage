@@ -1,289 +1,221 @@
-# Requirement & Design
+# Tensor Representation State Model
 
-## Purpose
+This model describes the runtime representation of a tensor and its relationships to named inputs. It defines the vocabulary for choosing a set of transformations and ordering that set. The [Registry](transformation_registry.md) implements the transformations, and [Coverage](coverage_and_deduplication.md) defines which inspected properties distinguish representations.
 
-The component aims to evaluate whether the path matches the target path conditions. It will be used to evaluate every freshly generated path. Input a path and `PathSpec`, the components will return the evaluation outcome.
+## Requirements
 
-Also, it will define the related data structures.
+### FR-1 — Representation state inspection
 
-## Functional Requirements
-
-### FR-1 — Representation State Inspection
-
-The component must inspect an input tensor and return a structured description of its representation state.
-
-- The description must include the properties supported by this component.
-- If a property describe the relationship between tensors, the related tensors must be identified.
-- Unsupported inputs must be reported. (Supported scope: `torch.strided`)
-
-#### Interface
-
-The purpose of `RepresentationState` is to describe a tensor’s features.
+Inspect a `torch.strided` tensor without changing its values, storage, view flags, gradient history or named aliases. Return a snapshot of observations. Preserve every reference name, including multiple names for one object.
 
 ```python
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Literal
+
+import torch
 
 Undetermined = Literal["undetermined"]
 
+
+@dataclass(frozen=True)
 class TensorRelationship:
+    """Pairwise facts about the inspected tensor and one named reference."""
+
     same_object: bool
     shares_storage: bool | Undetermined
     overlaps_memory: bool | Undetermined
 
-class RepresentationState:
-	# Basic metadate
-	shape: tuple[int, ...]
-	dtype: torch.dtype
-	device: torch.device
-	layout: torch.layout
-	
-	# Memory arrangement
-	stride: tuple[int, ...]
-	storage_offset: int
-	storage_nbytes: int
-	data_ptr_alignment: int | Undetermined # the largest number of alignment bytes
-	storage_data_ptr_alignment: int | Undetermined
-	is_contiguous: bool
-	is_channels_last_contiguous: bool
-	is_channels_last_3d_contiguous: bool
-	is_pinned: bool
-	
-	# View and overlap
-	is_view: bool
-	has_internal_overlap: bool | Undetermined
-	is_non_overlapping_and_dense: bool
-	
-	# Lazy value transformations
-	is_conj: bool
-  is_neg: bool
-  
-  # Gradient related
-  requires_grad: bool
-  is_leaf: bool
-  grad_fn_type: str | None
-	
-	# Relationships
-	relationships: Mapping[str, TensorRelationship] = field(
-        default_factory=dict
-    )
-```
 
-```python
+@dataclass(frozen=True)
+class RepresentationState:
+    """Snapshot for one tensor. Strides and storage_offset use element units."""
+
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    device: torch.device
+    layout: torch.layout
+    stride: tuple[int, ...]
+    storage_offset: int
+    storage_nbytes: int
+    data_ptr_alignment: int | Undetermined
+    storage_data_ptr_alignment: int | Undetermined
+    is_contiguous: bool
+    is_channels_last_contiguous: bool
+    is_channels_last_3d_contiguous: bool
+    is_pinned: bool
+    is_view: bool
+    has_internal_overlap: bool | Undetermined
+    is_non_overlapping_and_dense: bool
+    is_conj: bool
+    is_neg: bool
+    requires_grad: bool
+    is_leaf: bool
+    grad_fn_type: str | None
+    relationships: Mapping[str, TensorRelationship] = field(default_factory=dict)
+
+
 def inspect_tensor(
     t: torch.Tensor,
     *,
     references: Mapping[str, torch.Tensor] | None = None,
-) -> "RepresentationState":
-    """Inspect a tensor's representation state.
+) -> RepresentationState:
+    """Inspect t and compare it to each reference without mutating any input.
 
-    Args:
-        tensor: The tensor to inspect.
-        references: Optional named tensors used to inspect relationships between
-                                                        `tensor` and each reference tensor. (Names identify reference
-                                                        tensors in the returned state.)
+    Return a state with a read-only snapshot of the relationships. An absent
+    references argument yields an empty mapping. Use "undetermined" only
+    where the field type permits it.
 
-    Returns:
-        A RepresentationState containing the supported properties of `tensor`.
-        If references are provided, it also contains the supported relationships.
-        Properties that cannot be determined are marked as undetermined.
-
-    Raises:
-        ValueError: If any input tensor falls outside the component's support scope.
-        TypeError: If `tensor` is not a torch.Tensor, or `references` is neither
-                                                       None nor a mapping from strings to torch.Tensor objects.
+    Raise TypeError for a non-tensor or ill-typed references mapping.
+    Raise ValueError for unsupported layouts or unavailable required metadata.
     """
     ...
 ```
 
-Call `inspect_tensor(t, refs)` to get `t`'s representation state `state` :
+The engine inspects the original group. The Registry inspects each reconstructed candidate at its validation boundary and returns the final states. Keep state snapshots independent of later changes to the reference mapping and tensors.
 
-The function will check each field, fill the result in `state` , and finally return it. The Inspect methods are as follows.
+### FR-2 — Transformation vocabulary
 
-(Let `r`  be one of the references.)
-
-| **Field** | **Inspect Method** | **Others** |
-| --- | --- | --- |
-| `shape` | `tuple(t.shape)` | turn `t.shape` into `tuple` and save |
-| `dtype`  | `t.dtype` | save the return value directly |
-| `device` | `t.device` | save the return value directly |
-| `layout` | `t.layout` | save the return value directly |
-| `stride` | `tuple(t.stride())` | save the return value directly |
-| `storage_offset` | `t.storage_offset()` | save the return value directly |
-| `storage_nbytes` | `t.untyped_storage().nbytes()` | save the return value directly |
-| `data_ptr_alignment` | `address & -address`  | mark as undetermined if address is 0; otherwise, save the value directly |
-| `storage_data_ptr_alignment` | `t.untyped_storage().data_ptr()` | get the return value A and save the value of A&-A ( the largest power of 2 that divides A) |
-| `is_contiguous` | `t.is_contiguous(memory_format=torch.contiguous_format)` | save the return value directly |
-| `is_channels_last_contiguous` | `t.is_contiguous(memory_format=torch.channels_last)` | if ( t.ndim ≠ 4 ) save `False` 
-else save the return value |
-| `is_channels_last_3d_contiguous` | `t.is_contiguous(memory_format=torch.channels_last_3d)` | if ( t.ndim ≠ 5 ) save `False` 
-else save the return value |
-| `is_pinned` | `t.is_pinned` | save the return value directly |
-| `is_view` | `t._is_view()` | save the return value directly |
-| `has_internal_overlap` | `_inspect_internal_overlap(t)` | calculate the storage spaces of `t` by its `shape`, `stride`,  `storage_offset`  and check if there exist any overlap itself |
-| `is_non_overlapping_and_dense` | `torch.ops.aten.is_non_overlapping_and_dense.default(t)` | save the return value directly |
-| `is_conj` | `torch.is_conj(t)` | save the return value directly |
-| `is_neg` | `torch.is_neg(t)` | save the return value directly |
-| `requires_grad` | `t.requires_grad` | save the return value directly |
-| `is_leaf` | `t.is_leaf`  | save the return value directly |
-| `grad_fn_type` | `type(t.grad_fn).__**name__**` | save the return value directly |
-| `relationships[name].same_object` | `t is r` | save the value directly |
-| `relationships[name].shares_storage` | `t.untyped_storage() is r.untyped_storage()` | use `untyped_storage()`to `t` and `r` and compare the two return values |
-| `relationships[name].overlaps_memory` | `_inspect_memory_overlap(t, r)` | calculate the storage spaces of `t` and `r` by their `shape`, `stride`,  `storage_offset`  and check if there exist any overlap |
-
-### FR-2 — Transformations Definition
-
-The component must define the transformations to support. Only the transformations defined by us can join `pathSpec` and therefore join out path.
-
-### Interface
-
-`transformationType` are the transformations we support for now. There will be around 40 transformations.
+The 40 entries below correspond one-to-one with the [Registry transformation table](transformation_registry.md#transformation-table). Membership defines vocabulary. Applicability depends on the tensor and parameters at the step. The Registry owns `candidate_params`, `construct_preimage` and `apply`.
 
 ```python
-from enum import Enum
-
-
 class TransformationType(str, Enum):
-    TRANSPOSE = "transpose"
-    PERMUTE = "permute"
-    UNSQUEEZE = "unsqueeze"
-    SQUEEZE = "squeeze"
-    CONJ = "conj"
+    """Stable names for paths, coverage and replay."""
+
+    CLONE = "clone"
+    CONTIGUOUS = "contiguous"
+    VIEW = "view"
+    VIEW_AS = "view_as"
     RESHAPE = "reshape"
-    REAL = "real"
-    IMAG = "imag"
+    RESHAPE_AS = "reshape_as"
+    FLATTEN = "flatten"
+    RAVEL = "ravel"
+    UNFLATTEN = "unflatten"
+    SQUEEZE = "squeeze"
+    UNSQUEEZE = "unsqueeze"
+    TRANSPOSE = "transpose"
+    T = "t"
+    PERMUTE = "permute"
+    MOVEDIM = "movedim"
+    MOVEAXIS = "moveaxis"
+    SWAPAXES = "swapaxes"
+    SWAPDIMS = "swapdims"
+    EXPAND = "expand"
+    EXPAND_AS = "expand_as"
+    BROADCAST_TO = "broadcast_to"
+    AS_STRIDED = "as_strided"
     NARROW = "narrow"
     SELECT = "select"
-    EXPAND = "expand"
-    CONTIGUOUS = "contiguous"
-    CLONE = "clone"
-
-    # Other supported transformations
+    DIAGONAL = "diagonal"
+    UNFOLD = "unfold"
+    REPEAT = "repeat"
+    REPEAT_INTERLEAVE = "repeat_interleave"
+    TILE = "tile"
+    FLIP = "flip"
+    ROLL = "roll"
+    CONJ = "conj"
+    CONJ_PHYSICAL = "conj_physical"
+    RESOLVE_CONJ = "resolve_conj"
+    RESOLVE_NEG = "resolve_neg"
+    REAL = "real"
+    IMAG = "imag"
+    VIEW_AS_REAL = "view_as_real"
+    VIEW_AS_COMPLEX = "view_as_complex"
+    PIN_MEMORY = "pin_memory"
 ```
 
-```python
-from typing import Protocol, Any
-import torch
-
-
-class Transformation(Protocol):
-    @property
-    def transformation_type(self) -> TransformationType:
-        """
-        Get the transformation's type.
-        """
-        ...
-
-    def candidate_params(self, output_tensor: torch.Tensor) -> list[dict[str, Any]]:
-        """
-        Get the candidate params for backward construction.
-        ( For now, a predefined set of candidate parameters for backward construction
-        is hard-coded for each transformation. The parameter generation strategy may
-        be extended in the future.)
-        """
-        ...
-
-    def construct_preimage(
-        self, output_tensor: torch.Tensor, params: dict[str, Any]
-    ) -> torch.Tensor:
-        """
-        Execute a single step of backward construction.
-        """
-        ...
-
-    def apply(self, input_tensor: torch.Tensor, params: dict[str, Any]) -> torch.Tensor:
-        """
-        Execute a single step of forward execution.
-        """
-        ...
-```
-
-### FR-3 — Target Path Specification
-
-The component must allow callers to specify the path spec, which should be a collection of required transformations. All the transformations in `PathSpec` must appear in the final path.
-
-### Interface
+### FR-3 — Target path specification
 
 ```python
 @dataclass(frozen=True)
 class PathSpec:
+    """Exact unordered set of distinct transformations required in a path.
+
+    Store a canonical tuple sorted by enum value. Reject an empty set,
+    duplicates or more than five entries with ValueError. Reject non-enum
+    entries with TypeError. The explorer checks input-specific limits.
+    """
+
     transformations: tuple[TransformationType, ...]
+
+
+Path = tuple[TransformationType, ...]
+"""Nonempty forward order. Zero-based indices refer to this order in every phase."""
 ```
 
-## Constraints & Invariants (Optional)
+A path satisfies a target exactly when their lengths match, no type repeats and their type sets are equal. Order distinguishes paths. Concrete parameters are part of execution evidence. For `{NARROW, TRANSPOSE}` exactly two paths qualify. A singleton, a repeated operation or a path with an extra `CLONE` fails this check. The [Explorer](path_explorer.md) enforces the allowed vocabulary and effective length before issuing a path.
 
-- **INV-1 — Input Preservation:** The input tensor must not be modified during any process.
-- **INV-2 — Path Satisfaction:** The executed path must contain all transformations specified in the `PathSpec`.
+## Design
 
-## Summary
+### Inspecting fields (FR-1)
 
-Send the tensor we want to check into the function `inspect_tensor` , and the components will create a `RepresentationState` called s. It will be send Coverage & Deduplication part to count the coverage.
+Use `inspect_tensor(t, references=refs)`. Record each boolean as a value. Keep the full autograd metadata for validation and diagnosis even when a field is excluded from the [representation key](coverage_and_deduplication.md#fr-2--representation-deduplication).
 
-Create a `PathSpec` called target, which contains any `TransformationType` we want it to be in the path. Each `TransformationType` represent a `Transformation`.
+| Field | Observation |
+| --- | --- |
+| `shape`, `stride` | `tuple(t.shape)`, `tuple(t.stride())` |
+| `dtype`, `device`, `layout` | Corresponding tensor attributes |
+| `storage_offset`, `storage_nbytes` | `t.storage_offset()`, `t.untyped_storage().nbytes()` |
+| `data_ptr_alignment`, `storage_data_ptr_alignment` | Use `t.data_ptr()` and `t.untyped_storage().data_ptr()` respectively. For either address `a`, return `a & -a` for a known nonzero address, otherwise `"undetermined"`. |
+| `is_contiguous` | `t.is_contiguous(memory_format=torch.contiguous_format)` |
+| `is_channels_last_contiguous` | `t.ndim == 4 and t.is_contiguous(memory_format=torch.channels_last)` |
+| `is_channels_last_3d_contiguous` | `t.ndim == 5 and t.is_contiguous(memory_format=torch.channels_last_3d)` |
+| `is_pinned`, `is_view` | `t.is_pinned()`, `t._is_view()` |
+| `has_internal_overlap` | Whether two different logical indices address a common byte, as defined below |
+| `is_non_overlapping_and_dense` | `torch.ops.aten.is_non_overlapping_and_dense.default(t)` |
+| `is_conj`, `is_neg` | `torch.is_conj(t)`, `torch.is_neg(t)` |
+| `requires_grad`, `is_leaf` | `t.requires_grad`, `t.is_leaf` |
+| `grad_fn_type` | `None if t.grad_fn is None else type(t.grad_fn).__name__` |
 
-## Architecture Overview
+### Storage and overlap (FR-1)
 
-This is the architecture of the whole engine, and this spec focus on the part “Tensor Representation State Model”.
+For each tensor `t`, logical index `i` and intra-element byte `b`, the byte offset from its storage base is
 
-```mermaid
-flowchart TD
-    engine["original_tensor,\nexpected list size"]
+$$
+q_t(i,b) = \operatorname{element\_size}(t)
+\left(o_t + \sum_d i_d\,s_{t,d}\right) + b,\qquad
+0 \le b < \operatorname{element\_size}(t).
+$$
 
-    subgraph Explorer["Path Explorer"]
-        target["generate target"]
-        search["generate Path"]
-    end
+Here $o_t$ is the storage offset and $s_t$ the stride vector. Compare addresses within the same device address space. Offsets alone suffice for a common storage base. For different bases use their byte addresses if known. Keep absolute addresses local to inspection.
 
-    subgraph Registry["Transformation Registry"]
-        execute["execute_path"]
-        backward["Backward Construction<br/>A → C"]
-        prepare["Source Preparation<br/>C → C'"]
-        apply["Forward Execution<br/>C' → B"]
-        verify["validate B"]
-    end
+| Relationship | Decision |
+| --- | --- |
+| `same_object` | `t is r` |
+| `shares_storage` | Identity of the underlying untyped storage on the same device. A common Python storage object is sufficient evidence. Pointer equality alone is insufficient, especially for empty tensors. |
+| `overlaps_memory` | Nonempty intersection of addressed byte sets. Empty tensors address no bytes. Two disjoint slices can share storage. |
 
-    subgraph StateModel["Tensor Representation State Model"]
-        inspect["inspect_tensor"]
-        candidates["candidate_params"]
-    end
+Use fast proofs where possible, such as disjoint byte ranges or a repeated zero-stride dimension on a nonempty tensor. Intersecting bounding ranges alone do not establish overlap for strided slices. Otherwise compare addressed bytes exactly within the inspection resource limits. An inconclusive check yields `"undetermined"`. Unsupported required metadata and unproven relations must remain visible in the case record. The engine excludes groups with unproven required relations from mutation.
 
-    subgraph Coverage["Coverage & Deduplication"]
-        cov["count coverage"]
-        deduplicate["deduplication"]
-    end
+### Preserving relationships (FR-1)
 
-    collect["collect tensors, decide whether to continue"]
-    final["return tensor list"]
+Use stable input slot names across both executions. For every pair of slots preserve object identity relationships, storage sharing and byte overlap. When a storage group contains distinct tensor objects, also compare the **partition of logical positions by byte address** across the entire group.
 
-    engine -->|"original_tensor"| inspect
-    inspect -->|"RepresentationState"| deduplicate
+Traverse slots in name order, indices in row-major logical order, then bytes within each element. Give each new byte address the next integer upon first encounter and reuse its number on subsequent visits. The original and reconstructed sequences must match. A streaming implementation can instead maintain forward and reverse address maps and reject a conflicting entry. This test preserves both shared and distinct positions even when storage offsets change.
 
-    target -->|"PathSpec"| search
+A repeated reference to one object is rebound to the same replacement. A group with a single distinct object may acquire or lose internal overlap as a representation change. Record this in the state and check the target API's preconditions before comparison. Group reconstruction is limited to one dtype and device. Inspection can still identify overlap across dtypes.
 
-    search -->|"exploration record"| cov
-    cov -->|"feedback"| target
+## Invariants and acceptance examples
 
-    search -->|"Path"| execute
-    engine -->|"original_tensor"| execute
+- **INV-1 (FR-1).** All inspection is read-only. A tensor and all its references keep their original values, representation, alias relationships and gradient state.
+- **INV-2 (FR-2, FR-3).** Every issued path is an exact permutation of its target. A different ordering has its own identity.
 
-    execute --> backward
-    backward -->|"get params"| candidates
-    candidates -->|"params"| backward
+```python
+x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+col = x[:, 1]
+state = inspect_tensor(x, references={"again": x, "col": col})
+assert state.relationships["again"] == TensorRelationship(True, True, True)
+assert state.relationships["col"] == TensorRelationship(False, True, True)
+assert state.stride == (3, 1)
+assert state.grad_fn_type is None
 
-    backward -->|"preimage_tensor"| prepare
-    prepare -->|"source_tensor"| apply
-    apply -->|"result_tensor"| verify
-
-    verify -->|"validated result_tensor"| collect
-
-    collect --> deduplicate
-    deduplicate -->collect
-
-    collect -->|"keep exploring"| target
-    collect -->|"reach the size: stop exploring"| final
+b = x.t().contiguous().t()
+new_col = b[:, 1]
+assert b.stride() == (1, 2)
+assert torch.equal(col, new_col)
 ```
 
-## References (Optional)
+The original column uses element offsets `(1, 4)` and its replacement uses `(2, 3)`. Both alias primary indices `(0, 1)` and `(1, 1)`. On an all-ones matrix, substituting `b[:, 0]` preserves values and all three pairwise flags yet fails the partition check.
 
-https://docs.pytorch.org/docs/2.15/pytorch-api.html
-
-https://github.com/pytorch/pytorch/blob/main/torch/csrc/autograd/variable.cpp#L672
+Additional FR-1 boundaries include `x[:, 0]` and `x[:, 1]` (shared storage, no overlap), a scalar (one logical element), empty slices (no overlap) and `x.view(torch.uint8)`. Float32 element offset 1 overlaps byte offset 4 of the byte view. The last pair is inspectable and excluded from joint reconstruction.
