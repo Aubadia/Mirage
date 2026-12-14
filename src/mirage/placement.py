@@ -1,0 +1,268 @@
+"""Pilot stratification, constrained cost fits and deterministic LPT simulation."""
+
+from __future__ import annotations
+
+import heapq
+import itertools
+import math
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from .contracts import seed_for
+
+Profiles = Mapping[str, Sequence[Mapping[str, Any]]]
+Row = tuple[int, int, float]
+Fit = tuple[float, float, float]
+
+
+def strata(profiles: Profiles, seed: int) -> list[list[str]]:
+    """Tensor lists have priority. Split each group at the upper median count."""
+    groups: list[list[str]] = [[] for _ in range(4)]
+    for api, rows in profiles.items():
+        num = max((r["primaries"] for r in rows), default=0)
+        index = 0 if any(r["tensor_list"] for r in rows) else min(3, 1 + num)
+        groups[index].append(api)
+    halves = []
+    for group in groups:
+        group.sort(key=lambda a: (len(profiles[a]), a))
+        split = (len(group) + 1) // 2
+        for block in (group[:split], group[split:]):
+            block.sort(key=lambda a: (seed_for(seed, "pilot-api", a), a))
+            halves.append(block)
+    return halves
+
+
+def pilot_apis(profiles: Profiles, seed: int, *, sweep: bool = False) -> list[str]:
+    """Up to four from each half, then fill shortages by hash order."""
+    per = 1 if sweep else 4
+    selected = [api for half in strata(profiles, seed) for api in half[:per]]
+    rest = sorted(
+        set(profiles) - set(selected), key=lambda a: (seed_for(seed, "pilot-api", a), a)
+    )
+    return (selected + rest)[: 8 * per]
+
+
+def weights_count(baseline: bool, n: int, m: int, budget: int) -> int:
+    return n if baseline else n + 2 * budget * m
+
+
+def _solve(matrix: list[list[float]], rhs: list[float]) -> list[float] | None:
+    """Solve a scaled system of at most three variables, rejecting rank loss."""
+    n = len(rhs)
+    rows = [[*line, y] for line, y in zip(matrix, rhs, strict=True)]
+    for i in range(n):
+        pivot = max(range(i, n), key=lambda j: abs(rows[j][i]))
+        if abs(rows[pivot][i]) < 1e-10:
+            return None
+        rows[i], rows[pivot] = rows[pivot], rows[i]
+        rows[i] = [v / rows[i][i] for v in rows[i]]
+        for j in range(n):
+            if i != j:
+                rows[j] = [
+                    v - rows[j][i] * u for v, u in zip(rows[j], rows[i], strict=True)
+                ]
+    return [r[-1] for r in rows]
+
+
+def fit_cost(rows: Sequence[Row], *, baseline: bool) -> Fit | None:
+    """Three-variable NNLS by enumerating active faces. Require an identifiable design."""
+    dim = 2 if baseline else 3
+    if len(rows) < dim or any(
+        not math.isfinite(t) or min(n, m, t) < 0 for n, m, t in rows
+    ):
+        return None
+    features = [(1.0, float(n), float(m)) for n, m, _ in rows]
+    scales = [max(1.0, max(f[j] for f in features)) for j in range(dim)]
+    scaled = [[a / scales[j] for j, a in enumerate(f[:dim])] for f in features]
+    best = None
+    residual = math.inf
+    for active in range(dim, 0, -1):
+        for cols in itertools.combinations(range(dim), active):
+            matrix = [
+                [math.fsum(x[i] * x[j] for x in scaled) for j in cols] for i in cols
+            ]
+            rhs = [
+                math.fsum(x[i] * t for x, (_, _, t) in zip(scaled, rows, strict=True))
+                for i in cols
+            ]
+            y = _solve(matrix, rhs)
+            if y is None:
+                if active == dim:
+                    return None
+                continue
+            if min(y) < -1e-9:
+                continue
+            values = [0.0, 0.0, 0.0]
+            for i, k in enumerate(cols):
+                values[k] = max(0.0, y[i] / scales[k])
+            g, a, b = values
+            error = math.fsum((g + a * n + b * m - t) ** 2 for n, m, t in rows)
+            if error < residual:
+                residual = error
+                best = (g, a, b)
+    return best
+
+
+def lpt(weights: Mapping[str, float], nodes: int) -> list[tuple[str, int]]:
+    """Return ordered assignments with item ID and node index tie-breakers."""
+    loads = [(0.0, i) for i in range(nodes)]
+    order = []
+    if nodes < 1 or any(not math.isfinite(w) or w < 0 for w in weights.values()):
+        raise ValueError("invalid LPT inputs")
+    for item in sorted(weights, key=lambda i: (-weights[i], i)):
+        load, node = heapq.heappop(loads)
+        order.append((item, node))
+        heapq.heappush(loads, (load + weights[item], node))
+    return order
+
+
+def simulate(
+    queues: Sequence[Sequence[float]], slots: int
+) -> tuple[float, float | None]:
+    """Use (finish time, slot index) as the priority, retaining idle nodes."""
+    if slots < 1 or not queues:
+        raise ValueError("positive slot and node counts required")
+    totals = []
+    for queue in queues:
+        free = [(0.0, i) for i in range(slots)]
+        for seconds in queue:
+            if seconds < 0 or not math.isfinite(seconds):
+                raise ValueError("invalid measured time")
+            when, i = heapq.heappop(free)
+            heapq.heappush(free, (when + seconds, i))
+        totals.append(max(free)[0])
+    makespan = max(totals)
+    mean = math.fsum(totals) / len(totals)
+    return makespan, makespan / mean if mean else None
+
+
+def simulate_assignment(
+    weights: Mapping[str, float], durations: Mapping[str, float], nodes: int, slots: int
+) -> dict[str, Any]:
+    queues: list[list[float]] = [[] for _ in range(nodes)]
+    for name, node in lpt(weights, nodes):
+        queues[node].append(durations[name])
+    makespan, imbalance = simulate(queues, slots)
+    return {
+        "makespan": makespan,
+        "imbalance": imbalance,
+        "lower_bound": max(
+            max(durations.values(), default=0),
+            sum(durations.values()) / (nodes * slots),
+        ),
+    }
+
+
+def _predict(fit: Fit, n: int, m: int) -> float:
+    return fit[0] + n * fit[1] + m * fit[2]
+
+
+def evaluate_placement(
+    samples: Mapping[str, Mapping[str, Any]],
+    profiles: Profiles,
+    groups: Sequence[str],
+    path_budget: int,
+    slots: int,
+    *,
+    population: Mapping[str, Sequence[int]] | None = None,
+) -> dict[str, Any]:
+    """LOO by API across builds. A failed fit selects B1 for the entire campaign."""
+    by_group: dict[str, dict[str, Mapping[str, Any]]] = defaultdict(dict)
+    counts = population or {
+        a: (len(cases), sum(row["primaries"] for row in cases))
+        for a, cases in profiles.items()
+    }
+    actual = {}
+    b1 = {}
+    b2 = {}
+    calibration = {}
+    fits = {}
+    residuals = {}
+    outliers = {}
+    errors = []
+    for item, data in samples.items():
+        group, api = item.rsplit("/", 1)
+        if (
+            group not in groups
+            or api not in profiles
+            or not data.get("completed")
+            or data.get("seconds") is None
+        ):
+            errors.append(f"incomplete or unknown sample {item}")
+            continue
+        by_group[group][api] = data
+        actual[item] = data["seconds"]
+        b1[item] = weights_count(
+            group.endswith("/centaur"), data["n"], data["m"], path_budget
+        )
+    apis = set().union(*(set(v) for v in by_group.values()))
+    for group in groups:
+        observations = by_group[group]
+        baseline = group.endswith("/centaur")
+        denominator = sum(b1[f"{group}/{api}"] for api in observations)
+        calibration[group] = (
+            sum(r["seconds"] for r in observations.values()) / denominator
+            if denominator
+            else None
+        )
+        if not apis or observations.keys() != apis:
+            calibration[group] = None
+            errors.append(f"incomplete matrix for {group}")
+            continue
+
+        def train(
+            omit: str | None,
+            obs: Mapping[str, Mapping[str, Any]] = observations,
+            control: bool = baseline,
+        ) -> Fit | None:
+            rows = []
+            for name, info in sorted(obs.items()):
+                if name == omit:
+                    continue
+                rows.append((info["n"], info["m"], info["seconds"]))
+                if info["n"] > 10:
+                    if not info.get("prefix"):
+                        return None
+                    rows.append(tuple(info["prefix"]))
+            return fit_cost(rows, baseline=control)
+
+        full = train(None)
+        if full is None:
+            errors.append(f"insufficient timing variation or prefix data for {group}")
+            continue
+        fits[group] = full
+        for api, data in sorted(observations.items()):
+            fit = train(api)
+            item = f"{group}/{api}"
+            if fit is None:
+                errors.append(f"unidentified held-out fit for {item}")
+                continue
+            b2[item] = _predict(fit, data["n"], data["m"])
+            residuals[item] = actual[item] - _predict(full, data["n"], data["m"])
+        ns = [v["n"] for v in observations.values()]
+        ms = [v["m"] for v in observations.values()]
+        outliers[group] = [
+            a
+            for a, (n, m) in counts.items()
+            if not (min(ns) <= n <= max(ns) and min(ms) <= m <= max(ms))
+        ]
+    first = simulate_assignment(b1, actual, 4, slots)
+    second = simulate_assignment(b2, actual, 4, slots) if not errors else None
+    use_model = (
+        second is not None
+        and second["makespan"] < first["makespan"]
+        and first["imbalance"] is not None
+        and second["imbalance"] is not None
+        and second["imbalance"] <= first["imbalance"]
+    )
+    return {
+        "placement": "B2" if use_model else "B1",
+        "coefficients": fits,
+        "b1_seconds_per_weight": calibration,
+        "training": samples,
+        "residuals": residuals,
+        "outside_sample": outliers,
+        "errors": errors,
+        "held_out": {"B1": first, "B2": second, "predictions": b2},
+    }
