@@ -16,9 +16,11 @@ Coverage & Deduplication keeps, for each input tensor, a record of the paths tha
 # From the State Model spec: RepresentationState, TransformationType
 # From the Path Explorer spec: Path
 
-CoverageRequirement = (tuple[Literal["node"], TransformationType]
-                       | tuple[Literal["pair"], TransformationType, TransformationType]
-                       | tuple[Literal["edge"], TransformationType, TransformationType])
+CoverageRequirement = (
+    tuple[Literal["node"], TransformationType]
+    | tuple[Literal["pair"], TransformationType, TransformationType]
+    | tuple[Literal["edge"], TransformationType, TransformationType]
+)
 """A test requirement in the graph-coverage sense, where transformations are nodes and "t2 immediately follows t1 in a path" is an edge t1 -> t2, plus unordered pairs in the sense of pairwise combinatorial testing. Describes which transformations have been used, not tensor states:
 ("node", t): t appears in a path.
 ("pair", t1, t2): t1 and t2 both appear in a path, in any positions; t1's name sorts before t2's.
@@ -38,30 +40,37 @@ Record each executed path with its outcome, and report whether a path has been r
 
 ```python
 class CoverageTracker:
-	"""Coverage and deduplication records for one input tensor; create one per input."""
+    """Coverage and deduplication records for one input tensor; create one per input."""
 
-	def __init__(self, transforms: Sequence[TransformationType], max_length: int) -> None:
-		"""Args:
-			transforms: All transformations paths may use.
-			max_length: Maximum path length; "pair" and "edge" requirements exist only if >= 2.
+    def __init__(
+        self, transforms: Sequence[TransformationType], max_length: int
+    ) -> None:
+        """Args:
+                transforms: All transformations paths may use.
+                max_length: Maximum path length; "pair" and "edge" requirements exist only if >= 2.
 
-		Raises: ValueError if transforms is empty or has duplicates, or max_length < 0.
-		"""
+        Raises: ValueError if transforms is empty or has duplicates, or max_length < 0.
+        """
 
-	def is_seen(self, path: Path) -> bool:
-		"""Returns: Whether path has been recorded, whatever its outcome."""
+    def is_seen(self, path: Path) -> bool:
+        """Returns: Whether path has been recorded, whatever its outcome."""
 
-	def record_path(self, path: Path, outcome: PathOutcome, reason: str | None = None,
-	                failed_step: int | None = None) -> None:
-		"""Record an executed path and mark its requirements attempted, and also succeeded if outcome is "succeeded". If failed_step is given, only the requirements of path[:failed_step + 1], the steps that were reached, are marked attempted.
+    def record_path(
+        self,
+        path: Path,
+        outcome: PathOutcome,
+        reason: str | None = None,
+        failed_step: int | None = None,
+    ) -> None:
+        """Record an executed path and mark its requirements attempted, and also succeeded if outcome is "succeeded". If failed_step is given, only the requirements of path[:failed_step + 1], the steps that were reached, are marked attempted.
 
-		Args:
-			reason: Required for "failed" and "crashed"; must be None for "succeeded".
-			failed_step: Index in path of the failing transformation, if known; must be
-				None for "succeeded".
+        Args:
+                reason: Required for "failed" and "crashed"; must be None for "succeeded".
+                failed_step: Index in path of the failing transformation, if known; must be
+                        None for "succeeded".
 
-		Raises: ValueError if path was already recorded, is empty, is longer than max_length, repeats or names an unknown transformation, reason does not match outcome, or failed_step is out of range or given for "succeeded".
-		"""
+        Raises: ValueError if path was already recorded, is empty, is longer than max_length, repeats or names an unknown transformation, reason does not match outcome, or failed_step is out of range or given for "succeeded".
+        """
 ```
 
 ### FR-2 — [Representation Deduplication]
@@ -74,39 +83,45 @@ Record the representation of each produced tensor, and report whether its exact 
 RepresentationClass = tuple
 """An abstraction of a RepresentationState, coarser than representation_key, used to judge whether a representation is new in kind."""
 
+
 @dataclass(frozen=True)
 class RepresentationRecord:
-	"""Attributes:
-		is_new: No recorded state has the same representation_key; the caller keeps B.
-		is_new_class: No recorded state has the same representation_class.
-	"""
-	is_new: bool
-	is_new_class: bool
+    """Attributes:
+    is_new: No recorded state has the same representation_key; the caller keeps B.
+    is_new_class: No recorded state has the same representation_class.
+    """
 
-class CoverageTracker:   # (continued)
+    is_new: bool
+    is_new_class: bool
 
-	def add_representation(self, state: RepresentationState,
-	                       path: Path | None) -> RepresentationRecord:
-		"""Record state, and report whether its key and its class are new for this input.
 
-		Args:
-			path: The path, recorded as "succeeded", that produced state; None for
-				the original input.
+class CoverageTracker:  # (continued)
+    def add_representation(
+        self, state: RepresentationState, path: Path | None
+    ) -> RepresentationRecord:
+        """Record state, and report whether its key and its class are new for this input.
 
-		Returns: Whether state's representation_key and representation_class are new.
+        Args:
+                path: The path, recorded as "succeeded", that produced state; None for
+                        the original input.
 
-		Raises: ValueError if path is not recorded as "succeeded", or a representation was already added for path (or for the original input, when path is None).
-		"""
+        Returns: Whether state's representation_key and representation_class are new.
+
+        Raises: ValueError if path is not recorded as "succeeded", or a representation was already added for path (or for the original input, when path is None).
+        """
+
 
 def representation_key(state: RepresentationState) -> tuple:
-	"""The fields of state that identify its representation, in the order listed in the Design, with dtype, device, and layout as strings. Excludes storage_nbytes, data_ptr_alignment, storage_data_ptr_alignment, and relationships."""
+    """The fields of state that identify its representation, in the order listed in the Design, with dtype, device, and layout as strings. Excludes storage_nbytes, data_ptr_alignment, storage_data_ptr_alignment, and relationships."""
+
 
 def representation_hash(state: RepresentationState) -> str:
-	"""Lowercase hex SHA-256 digest of representation_key(state), serialized as
-	defined in the Design. The tracker compares representations by this hash."""
+    """Lowercase hex SHA-256 digest of representation_key(state), serialized as
+    defined in the Design. The tracker compares representations by this hash."""
+
 
 def representation_class(state: RepresentationState) -> RepresentationClass:
-	"""(layout kind, storage_offset > 0, has a zero stride, has a size-1 dim with a non-canonical stride, conj/neg bit, degenerate shape) of state; each component is defined in the Design."""
+    """(layout kind, storage_offset > 0, has a zero stride, has a size-1 dim with a non-canonical stride, conj/neg bit, degenerate shape) of state; each component is defined in the Design."""
 ```
 
 ### FR-3 — [Coverage Report]
@@ -118,50 +133,51 @@ Report the coverage requirements of a path, the requirements not yet covered by 
 ```python
 @dataclass(frozen=True)
 class CoverageReport:
-	"""Attributes:
-		nodes_total, pairs_total, edges_total: All "node" / "pair" / "edge" requirements
-			within max_length, including those using transformations that never apply
-			to this input.
-		nodes_attempted, nodes_succeeded, pairs_attempted, pairs_succeeded,
-		edges_attempted, edges_succeeded: Requirements of each kind covered by any
-			recorded path / by a path recorded as "succeeded".
-		paths_attempted, paths_succeeded: Number of recorded paths / of those recorded as "succeeded".
-		unique_representations, unique_classes: Representation keys / classes added as new, excluding the input's own.
-		failures: Each "failed" or "crashed" path with its outcome and reason, in record order.
-	"""
-	nodes_total: int
-	nodes_attempted: int
-	nodes_succeeded: int
-	pairs_total: int
-	pairs_attempted: int
-	pairs_succeeded: int
-	edges_total: int
-	edges_attempted: int
-	edges_succeeded: int
-	paths_attempted: int
-	paths_succeeded: int
-	unique_representations: int
-	unique_classes: int
-	failures: tuple[tuple[Path, PathOutcome, str], ...]
+    """Attributes:
+    nodes_total, pairs_total, edges_total: All "node" / "pair" / "edge" requirements
+            within max_length, including those using transformations that never apply
+            to this input.
+    nodes_attempted, nodes_succeeded, pairs_attempted, pairs_succeeded,
+    edges_attempted, edges_succeeded: Requirements of each kind covered by any
+            recorded path / by a path recorded as "succeeded".
+    paths_attempted, paths_succeeded: Number of recorded paths / of those recorded as "succeeded".
+    unique_representations, unique_classes: Representation keys / classes added as new, excluding the input's own.
+    failures: Each "failed" or "crashed" path with its outcome and reason, in record order.
+    """
 
-class CoverageTracker:   # (continued)
+    nodes_total: int
+    nodes_attempted: int
+    nodes_succeeded: int
+    pairs_total: int
+    pairs_attempted: int
+    pairs_succeeded: int
+    edges_total: int
+    edges_attempted: int
+    edges_succeeded: int
+    paths_attempted: int
+    paths_succeeded: int
+    unique_representations: int
+    unique_classes: int
+    failures: tuple[tuple[Path, PathOutcome, str], ...]
 
-	def requirements_of(self, path: Path) -> frozenset[CoverageRequirement]:
-		"""The requirements a path covers.
 
-		Returns: One "node" requirement per element, one "pair" requirement per two elements, and one "edge" requirement per two adjacent elements. Does not require path to be recorded.
+class CoverageTracker:  # (continued)
+    def requirements_of(self, path: Path) -> frozenset[CoverageRequirement]:
+        """The requirements a path covers.
 
-		Raises: ValueError if path is empty, is longer than max_length, or repeats or names an unknown transformation.
-		"""
+        Returns: One "node" requirement per element, one "pair" requirement per two elements, and one "edge" requirement per two adjacent elements. Does not require path to be recorded.
 
-	def unattempted_requirements(self) -> frozenset[CoverageRequirement]:
-		"""Collect the requirements not yet attempted, for choosing future PathSpecs.
+        Raises: ValueError if path is empty, is longer than max_length, or repeats or names an unknown transformation.
+        """
 
-		Returns: All requirements within max_length not covered by any recorded path.
-		"pair" and "edge" requirements exist only if max_length >= 2."""
+    def unattempted_requirements(self) -> frozenset[CoverageRequirement]:
+        """Collect the requirements not yet attempted, for choosing future PathSpecs.
 
-	def report(self) -> CoverageReport:
-		"""Returns: A summary computed from the records so far; does not change them."""
+        Returns: All requirements within max_length not covered by any recorded path.
+        "pair" and "edge" requirements exist only if max_length >= 2."""
+
+    def report(self) -> CoverageReport:
+        """Returns: A summary computed from the records so far; does not change them."""
 ```
 
 ## Constraints & Invariants (Optional)
@@ -228,7 +244,7 @@ T = TransformationType
 tracker = CoverageTracker([T.NARROW, T.SELECT, T.TRANSPOSE], max_length=2)
 # 3 "node" + 3 "pair" + 6 "edge" requirements
 
-tracker.add_representation(state_a, None)                    # the input itself
+tracker.add_representation(state_a, None)  # the input itself
 
 tracker.record_path((T.TRANSPOSE,), "succeeded")
 tracker.add_representation(state_b1, (T.TRANSPOSE,))
@@ -244,7 +260,7 @@ tracker.add_representation(state_b3, (T.TRANSPOSE, T.NARROW))
 
 tracker.record_path((T.SELECT,), "failed", reason="no applicable params")
 
-tracker.is_seen((T.TRANSPOSE,))                                 # True
+tracker.is_seen((T.TRANSPOSE,))  # True
 tracker.unattempted_requirements()
 # {("pair", NARROW, SELECT), ("pair", SELECT, TRANSPOSE),
 #  ("edge", NARROW, SELECT), ("edge", SELECT, NARROW),
@@ -321,10 +337,14 @@ flowchart LR
 #### Internal Interfaces (Optional)
 
 ```python
-class CoverageTracker:   # (continued)
-	_hashes: set[str]                     # hashes of added states, the input's own included
-	_classes: set[RepresentationClass]    # classes of added states, the input's own included
-	_represented: set[Path | None]        # paths that already have a representation; None for the input
+class CoverageTracker:  # (continued)
+    _hashes: set[str]  # hashes of added states, the input's own included
+    _classes: set[
+        RepresentationClass
+    ]  # classes of added states, the input's own included
+    _represented: set[
+        Path | None
+    ]  # paths that already have a representation; None for the input
 ```
 
 #### Dependencies (Optional)

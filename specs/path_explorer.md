@@ -24,9 +24,9 @@ Inputs are grouped by ContextKey, e.g. (3, True, True, False), and each group ke
 its own bandit statistics; different groups do not share Thompson sampling
 distributions."""
 
-def context_of(state: RepresentationState) -> ContextKey:
-	"""Transfer RepresentationState into ContextKey"""
 
+def context_of(state: RepresentationState) -> ContextKey:
+    """Transfer RepresentationState into ContextKey"""
 ```
 
 ### FR-1 — [Generate target]
@@ -38,83 +38,91 @@ Choose the next PathSpec for the current input by delegating to a `TargetStrateg
 ```python
 @dataclass(frozen=True)
 class TargetContext:
-	"""What a strategy may read when proposing a target for one input. (Especially for Contextual Multi-Armed Bandit)
+    """What a strategy may read when proposing a target for one input. (Especially for Contextual Multi-Armed Bandit)
 
-	Attributes:
-		initial: Representation state of the input tensor A.
-		context: context_of(initial).
-		seed: The explorer's seed for this input; strategies derive their random choices from it.
-		transforms: Transformations a target may use, sorted.
-		max_length: Effective maximum number of transformations in a target.
-		tracker: This input's coverage and deduplication records; read only.
-	"""
-	initial: RepresentationState
-	context: ContextKey
-	seed: int
-	transforms: tuple[TransformationType, ...]
-	max_length: int
-	tracker: CoverageTracker
+    Attributes:
+            initial: Representation state of the input tensor A.
+            context: context_of(initial).
+            seed: The explorer's seed for this input; strategies derive their random choices from it.
+            transforms: Transformations a target may use, sorted.
+            max_length: Effective maximum number of transformations in a target.
+            tracker: This input's coverage and deduplication records; read only.
+    """
+
+    initial: RepresentationState
+    context: ContextKey
+    seed: int
+    transforms: tuple[TransformationType, ...]
+    max_length: int
+    tracker: CoverageTracker
+
 
 @dataclass(frozen=True)
 class Observation:
-	"""The result of executing one proposed path.
+    """The result of executing one proposed path.
 
-	Attributes:
-		new_class: Whether B's representation class is new for this input;
-			None unless outcome is "succeeded".
-		failed_step: Index in path of the failing transformation, if known.
-	"""
-	path: Path
-	outcome: PathOutcome
-	new_class: bool | None
-	failed_step: int | None = None
+    Attributes:
+            new_class: Whether B's representation class is new for this input;
+                    None unless outcome is "succeeded".
+            failed_step: Index in path of the failing transformation, if known.
+    """
+
+    path: Path
+    outcome: PathOutcome
+    new_class: bool | None
+    failed_step: int | None = None
+
 
 class TargetStrategy(Protocol):
-	"""Chooses targets. One strategy object may serve many inputs."""
+    """Chooses targets. One strategy object may serve many inputs."""
 
-	def propose(self, ctx: TargetContext) -> PathSpec | None:
-		"""Return a non-empty target whose transformations are distinct, all in ctx.transforms, at most ctx.max_length in number, and that has at least one ordering not
-	  ctx.tracker.is_seen; or None if no such target exists. Given the same strategy state and the same ctx, return the same result."""
+    def propose(self, ctx: TargetContext) -> PathSpec | None:
+        """Return a non-empty target whose transformations are distinct, all in ctx.transforms, at most ctx.max_length in number, and that has at least one ordering not
+        ctx.tracker.is_seen; or None if no such target exists. Given the same strategy state and the same ctx, return the same result."""
 
-	def observe(self, ctx: TargetContext, obs: Observation) -> None:
-		"""Update the strategy's state with one execution result."""
+    def observe(self, ctx: TargetContext, obs: Observation) -> None:
+        """Update the strategy's state with one execution result."""
+
 
 class PathExplorer:
-	"""Proposes paths for one input tensor; create one explorer per input.
-	The strategy may be shared across explorers."""
+    """Proposes paths for one input tensor; create one explorer per input.
+    The strategy may be shared across explorers."""
 
-	tracker: CoverageTracker   # created by the explorer; read by callers for reports
+    tracker: CoverageTracker  # created by the explorer; read by callers for reports
 
-	def __init__(self, initial: RepresentationState,
-	             transforms: Sequence[TransformationType],
-	             strategy: TargetStrategy,
-	             seed: int,
-	             max_length: int = 3,
-	             paths_per_target: int | None = None,
-	             guided: bool = True) -> None:
-		"""Create the tracker with the effective max length, which is max_length,
-		but 1 if initial is 0-dim and 0 (no paths) if it has no elements, and record
-		initial as the input's own representation.
+    def __init__(
+        self,
+        initial: RepresentationState,
+        transforms: Sequence[TransformationType],
+        strategy: TargetStrategy,
+        seed: int,
+        max_length: int = 3,
+        paths_per_target: int | None = None,
+        guided: bool = True,
+    ) -> None:
+        """Create the tracker with the effective max length, which is max_length,
+        but 1 if initial is 0-dim and 0 (no paths) if it has no elements, and record
+        initial as the input's own representation.
 
-		Args:
-			seed: Passed to the strategy as TargetContext.seed. Give each input a different seed, e.g. derived from its test case and parameter name.
-			paths_per_target: The most paths taken from one target; None for no limit.
-				Used only when guided is True.
-			guided: If True, paths are ordered and taken by coverage (FR-2). If False,
-				one unseen ordering of each target is chosen at random, for the Random
-				baseline.
+        Args:
+                seed: Passed to the strategy as TargetContext.seed. Give each input a different seed, e.g. derived from its test case and parameter name.
+                paths_per_target: The most paths taken from one target; None for no limit.
+                        Used only when guided is True.
+                guided: If True, paths are ordered and taken by coverage (FR-2). If False,
+                        one unseen ordering of each target is chosen at random, for the Random
+                        baseline.
 
-		Raises: ValueError if transforms is empty or has duplicates, max_length
-			is less than 1, or paths_per_target is less than 1.
-		"""
+        Raises: ValueError if transforms is empty or has duplicates, max_length
+                is less than 1, or paths_per_target is less than 1.
+        """
 
-	def next_target(self) -> PathSpec | None:
-		"""The strategy's proposal for this input, checked against INV-FR1-1.
+    def next_target(self) -> PathSpec | None:
+        """The strategy's proposal for this input, checked against INV-FR1-1.
 
-		Returns: None if the strategy returns None or the effective max length is 0.
+        Returns: None if the strategy returns None or the effective max length is 0.
 
-		Raises: ValueError if the strategy's proposal does not satisfy INV-FR1-1.
-		"""
+        Raises: ValueError if the strategy's proposal does not satisfy INV-FR1-1.
+        """
 ```
 
 ### FR-2 — [Generate path]
@@ -126,26 +134,25 @@ If `guided` is False, `next_path` instead takes one unseen ordering of each targ
 #### Interface
 
 ```python
-class PathExplorer:   # (continued)
+class PathExplorer:  # (continued)
+    def paths_for(self, spec: PathSpec) -> tuple[Path, ...]:
+        """Orderings of spec.transformations, treated as a set, that are not
+        tracker.is_seen, sorted by the number of requirements in
+        tracker.requirements_of(path) that are in tracker.unattempted_requirements()
+        (descending), then in the seeded order. Depends only on the seed and tracker state.
 
-	def paths_for(self, spec: PathSpec) -> tuple[Path, ...]:
-		"""Orderings of spec.transformations, treated as a set, that are not
-		tracker.is_seen, sorted by the number of requirements in
-		tracker.requirements_of(path) that are in tracker.unattempted_requirements()
-		(descending), then in the seeded order. Depends only on the seed and tracker state.
+        Raises: ValueError if spec is empty, repeats or names an unknown transformation, or has more transformations than the effective max length.
+        """
 
-		Raises: ValueError if spec is empty, repeats or names an unknown transformation, or has more transformations than the effective max length.
-		"""
+    def next_path(self) -> Path | None:
+        """The next path to execute. If guided, the first path of paths_for(target):
+        target stays the current target while that path covers an unattempted
+        requirement and fewer than paths_per_target paths have been taken from it, and is otherwise a new next_target(), from which at least one path is taken. If not guided, an unseen ordering of next_target() chosen at random. The caller must report each returned path before calling again.
 
-	def next_path(self) -> Path | None:
-		"""The next path to execute. If guided, the first path of paths_for(target):
-		target stays the current target while that path covers an unattempted
-		requirement and fewer than paths_per_target paths have been taken from it, and is otherwise a new next_target(), from which at least one path is taken. If not guided, an unseen ordering of next_target() chosen at random. The caller must report each returned path before calling again.
+        Returns: None if next_target returns None.
 
-		Returns: None if next_target returns None.
-
-		Raises: ValueError if the path last returned has not been reported.
-		"""
+        Raises: ValueError if the path last returned has not been reported.
+        """
 ```
 
 ### FR-3 — [Report Result]
@@ -155,26 +162,29 @@ Record each execution result in the tracker, then pass it to the strategy.
 #### Interface
 
 ```python
-class PathExplorer:   # (continued)
+class PathExplorer:  # (continued)
+    def report(
+        self,
+        path: Path,
+        outcome: PathOutcome,
+        state: RepresentationState | None = None,
+        reason: str | None = None,
+        failed_step: int | None = None,
+    ) -> bool:
+        """Record path with its outcome in the tracker; if outcome is "succeeded", add state as B's representation; then call strategy.observe once.
 
-	def report(self, path: Path, outcome: PathOutcome,
-	           state: RepresentationState | None = None,
-	           reason: str | None = None,
-	           failed_step: int | None = None) -> bool:
-		"""Record path with its outcome in the tracker; if outcome is "succeeded", add state as B's representation; then call strategy.observe once.
+        Args:
+                state: B's representation state; required for "succeeded", None otherwise.
+                reason: Required for "failed" and "crashed"; None for "succeeded".
+                failed_step: Index in path of the failing transformation, if the Registry
+                        reports it; None for "succeeded". Passed to the tracker, so requirements
+                        after that step are not marked attempted.
 
-		Args:
-			state: B's representation state; required for "succeeded", None otherwise.
-			reason: Required for "failed" and "crashed"; None for "succeeded".
-			failed_step: Index in path of the failing transformation, if the Registry
-				reports it; None for "succeeded". Passed to the tracker, so requirements
-				after that step are not marked attempted.
+        Returns: True if outcome is "succeeded" and B's representation_key is new for this input, so the caller keeps B; otherwise False.
 
-		Returns: True if outcome is "succeeded" and B's representation_key is new for this input, so the caller keeps B; otherwise False.
-
-		Raises: ValueError if path is not the path last returned by next_path, was
-			already reported, or the other arguments do not match outcome.
-		"""
+        Raises: ValueError if path is not the path last returned by next_path, was
+                already reported, or the other arguments do not match outcome.
+        """
 ```
 
 ## Constraints & Invariants (Optional)
@@ -233,18 +243,29 @@ flowchart LR
 ## End-to-End Example
 
 ```python
-strategy = BanditStrategy(seed=0)     # combinatorial Thompson sampling; shared across inputs
+strategy = BanditStrategy(
+    seed=0
+)  # combinatorial Thompson sampling; shared across inputs
 
-explorer = PathExplorer(state_a, transforms, strategy, seed=seed_a)   # state_a = inspect_tensor(A); seed_a from A's test case
+explorer = PathExplorer(
+    state_a, transforms, strategy, seed=seed_a
+)  # state_a = inspect_tensor(A); seed_a from A's test case
 kept = []
 
-while len(kept) < n and (path := explorer.next_path()) is not None:   # FR-1 (strategy.propose) + FR-2
+while (
+    len(kept) < n and (path := explorer.next_path()) is not None
+):  # FR-1 (strategy.propose) + FR-2
+    outcome, b, state_b, reason = run(
+        path
+    )  # executed by the caller (Registry + inspect_tensor)
 
-	outcome, b, state_b, reason = run(path)        # executed by the caller (Registry + inspect_tensor)
-
-	if explorer.report(path, outcome,              # FR-3; also calls strategy.observe
-	                   state=state_b, reason=reason):
-		kept.append(b)                             # B's representation is new for this input
+    if explorer.report(
+        path,
+        outcome,  # FR-3; also calls strategy.observe
+        state=state_b,
+        reason=reason,
+    ):
+        kept.append(b)  # B's representation is new for this input
 ```
 
 ## Implementation
@@ -311,14 +332,19 @@ flowchart LR
 
 ```python
 class GreedyCoverageStrategy:
-	def __init__(self, criterion: Literal["PAIRWISE", "EXHAUSTIVE"] = "PAIRWISE",
-	             seed: int = 0) -> None: ...
+    def __init__(
+        self, criterion: Literal["PAIRWISE", "EXHAUSTIVE"] = "PAIRWISE", seed: int = 0
+    ) -> None: ...
+
 
 class BanditStrategy:
-	def __init__(self, seed: int = 0, prior_s: float = 1.0, prior_f: float = 1.0) -> None: ...
+    def __init__(
+        self, seed: int = 0, prior_s: float = 1.0, prior_f: float = 1.0
+    ) -> None: ...
+
 
 class RandomStrategy:
-	def __init__(self, seed: int = 0) -> None: ...
+    def __init__(self, seed: int = 0) -> None: ...
 ```
 
 #### Dependencies (Optional)
@@ -367,10 +393,12 @@ flowchart LR
 #### Internal Interfaces (Optional)
 
 ```python
-class PathExplorer:   # (continued)
-	_pending: Path | None = None    # the path last returned by next_path and not yet reported
-	_target: PathSpec | None = None  # the current target when guided
-	_taken: int = 0                  # paths taken from _target
+class PathExplorer:  # (continued)
+    _pending: Path | None = (
+        None  # the path last returned by next_path and not yet reported
+    )
+    _target: PathSpec | None = None  # the current target when guided
+    _taken: int = 0  # paths taken from _target
 ```
 
 ### D3 — [Report Result]
