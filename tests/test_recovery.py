@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from mirage import scheduler
-from mirage.campaign import (
+from mirage.cluster import scheduler
+from mirage.cluster.campaign import (
     PHASES,
     VERSIONS,
     CampaignConfig,
@@ -19,9 +19,9 @@ from mirage.campaign import (
     freeze_campaign,
     read_campaign,
 )
-from mirage.journal import FileJournal, file_sha
-from mirage.policy import SearchPolicy
-from mirage.scheduler import ProgressMonitor, srun_command, worker_invocation
+from mirage.cluster.scheduler import ProgressMonitor, srun_command, worker_invocation
+from mirage.mutation.policy import SearchPolicy
+from mirage.storage.journal import FileJournal, file_sha
 
 
 def test_python_312_compatibility():
@@ -205,7 +205,7 @@ def test_mocked_worker_empty_and_unsupported(cluster, monkeypatch):
     """FR-2/4/5. Empty and unavailable APIs have different outcomes and zero calls."""
     import torch
 
-    from mirage import environment, worker
+    from mirage.cluster import environment, worker
 
     monkeypatch.setattr(
         environment,
@@ -387,9 +387,9 @@ def test_environment_checks_before_restoring(monkeypatch):
     """D6. Validate the sole visible GPU, exact version and all dependency fingerprints."""
     import torch
 
-    from mirage import environment
+    from mirage.centaur.execution import version
+    from mirage.cluster import environment
     from mirage.contracts import digest
-    from mirage.execution import version
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
@@ -616,7 +616,8 @@ def test_supervisor_closes_pending_once(cluster, monkeypatch, stage):
 
 def test_completed_prefix_before_next_fetch(monkeypatch):
     """Parallel D6. Include work on case ten and exclude any time spent loading eleven."""
-    from mirage import corpus, worker
+    from mirage.centaur import corpus
+    from mirage.cluster import worker
     from mirage.contracts import TestCase as Case
 
     clock = [1.0]
@@ -672,9 +673,9 @@ def test_worker_isolation_scopes_cluster_mounts(cluster, tmp_path):
 
 def test_environment_fingerprints_lock_and_runtime(tmp_path, monkeypatch):
     """Parallel D6. Build settings and dependency lock changes invalidate checkpoints."""
-    from mirage import environment
+    from mirage.cluster import environment
     from mirage.contracts import digest
-    from mirage.journal import file_sha
+    from mirage.storage.journal import file_sha
 
     lock = tmp_path / "mirage-requirements.txt"
     lock.write_text("torch==2.15.0\n")
@@ -749,7 +750,7 @@ def test_launch_timing_and_separate_queue_delay(cluster, monkeypatch, early_stop
 
 def test_timing_concurrent_windows(tmp_path):
     """Parallel D6. Count concurrent nodes once and keep resubmission gaps visible."""
-    from mirage import timing
+    from mirage.cluster import timing
 
     root = tmp_path / "submissions"
     root.mkdir()
@@ -780,7 +781,7 @@ def test_gpu_uuid_normalization_for_device_sampling(monkeypatch):
     """Parallel FR-4/5. Preserve physical UUIDs across torch property display formats."""
     import torch
 
-    from mirage import environment
+    from mirage.cluster import environment
 
     raw = "00112233-4455-6677-8899-aabbccddeeff"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -796,7 +797,7 @@ def test_gpu_uuid_normalization_for_device_sampling(monkeypatch):
 
 def test_large_prefix_verified_in_chunks(tmp_path, monkeypatch):
     """Parallel FR-6/7. A long verified prefix keeps its own bounded checkpoint gaps."""
-    from mirage import journal as module
+    from mirage.storage import journal as module
 
     with FileJournal(tmp_path, "old") as previous:
         for idx in range(150):

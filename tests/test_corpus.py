@@ -7,9 +7,9 @@ from typing import Any, cast
 import pytest
 import torch
 
-from mirage.adapter import CentaurBindings, using_centaur
-from mirage.corpus import freeze_corpus, frozen_cases
-from mirage.wire import pack, unpack
+from mirage.centaur.adapter import CentaurBindings, using_centaur
+from mirage.centaur.corpus import freeze_corpus, frozen_cases
+from mirage.storage.wire import pack, unpack
 
 
 def test_typed_alias_roundtrip():
@@ -96,8 +96,8 @@ def test_empty_offset_roundtrip():
 def test_portable_gate_inputs():
     """Milestone D1. Gate both workers on the same serialized concrete fixture."""
     np = pytest.importorskip("numpy")
-    from mirage import environment
-    from mirage.wire import sha
+    from mirage.cluster import environment
+    from mirage.storage.wire import sha
 
     case, fingerprint = environment._fixture()
     assert case.api == "torch.matmul" and case.input_dict["out"] is None

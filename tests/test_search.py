@@ -16,9 +16,9 @@ from mirage.contracts import (
 from mirage.contracts import (
     TransformationType as T,
 )
-from mirage.coverage import CoverageTracker
-from mirage.engine import Engine, MutationConfig, replay_group
-from mirage.explorer import (
+from mirage.mutation.coverage import CoverageTracker
+from mirage.mutation.engine import Engine, MutationConfig, replay_group
+from mirage.mutation.explorer import (
     BanditStrategy,
     GreedyCoverageStrategy,
     ObservationError,
@@ -29,9 +29,9 @@ from mirage.explorer import (
     reward_bins,
     split_probability,
 )
-from mirage.policy import SearchPolicy, using_policy
-from mirage.registry import TRANSFORMATIONS, execute_path
-from mirage.state import inspect_tensor, same_partition
+from mirage.mutation.policy import SearchPolicy, using_policy
+from mirage.mutation.registry import TRANSFORMATIONS, execute_path
+from mirage.mutation.state import inspect_tensor, same_partition
 
 
 def matrix():
@@ -368,8 +368,8 @@ def test_malformed_proposal():
 
 def test_interrupted_attempt_can_be_recovered(tmp_path, monkeypatch):
     """Parallel FR-6. Restore successful candidates from an open path once."""
-    from mirage.events import bind_search
-    from mirage.journal import FileJournal
+    from mirage.storage.events import bind_search
+    from mirage.storage.journal import FileJournal
 
     a = matrix()
     primary = ("args", 0)
@@ -456,9 +456,9 @@ def test_reject_malformed_success_atomically():
 
 def test_partial_preimage_recovery(tmp_path):
     """Parallel FR-6. A budget stop may survive a lost path report."""
-    from mirage.engine import _recover
-    from mirage.events import SearchJournal
-    from mirage.journal import FileJournal
+    from mirage.mutation.engine import _recover
+    from mirage.storage.events import SearchJournal
+    from mirage.storage.journal import FileJournal
 
     x = matrix()
     path = (T.NARROW, T.TRANSPOSE)
@@ -484,8 +484,8 @@ def test_partial_preimage_recovery(tmp_path):
 
 def test_no_reexecution_and_frozen_variants(monkeypatch, tmp_path):
     """Milestone FR-1. Expose saved candidate groups, never repeat the search to iterate."""
-    from mirage.events import bind_search
-    from mirage.journal import FileJournal
+    from mirage.storage.events import bind_search
+    from mirage.storage.journal import FileJournal
 
     x = matrix()
     initial = x.clone()
@@ -529,7 +529,7 @@ def test_no_materialization_for_zero_retained_keys(monkeypatch):
 
 def test_forced_tie_shared_draws(monkeypatch):
     """Explorer FR-1. Fixed depth shares one score per active suffix, guidance breaks ties."""
-    from mirage.bandit import Node
+    from mirage.mutation.bandit import Node
 
     calls = []
 
@@ -562,8 +562,8 @@ def test_forced_tie_shared_draws(monkeypatch):
 
 def test_failed_feedback_durable_before_primary(tmp_path, monkeypatch):
     """Parallel FR-6. A feedback failure survives a stop before the primary checkpoint."""
-    from mirage.events import bind_search
-    from mirage.journal import FileJournal
+    from mirage.storage.events import bind_search
+    from mirage.storage.journal import FileJournal
 
     a = matrix()
     key = ("args", 0)
@@ -636,7 +636,7 @@ def test_duplicate_across_and_within_paths():
 def test_tie_changes_enabled_path_but_unique_maximum_does_not(monkeypatch):
     """Explorer D1.3 and RQ3. Isolate gain under the very same scored candidate sets."""
     from mirage.analysis import coverage_summary
-    from mirage.bandit import Node
+    from mirage.mutation.bandit import Node
 
     initial = inspect_tensor(matrix())
 
@@ -685,8 +685,8 @@ def test_tie_changes_enabled_path_but_unique_maximum_does_not(monkeypatch):
 def test_worker_resource_failure_keeps_completed_groups(tmp_path, monkeypatch, kind):
     """Parallel FR-5/6. Retire a failed worker while preserving prior groups without learning."""
     from mirage.analysis import summarize
-    from mirage.events import bind_search
-    from mirage.journal import FileJournal
+    from mirage.storage.events import bind_search
+    from mirage.storage.journal import FileJournal
 
     cls = type(TRANSFORMATIONS[T.NARROW])
     previous = cls.apply

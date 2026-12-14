@@ -9,10 +9,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .campaign import CONFIGURATIONS, VERSIONS, manifest_rows, read_campaign
-from .contracts import CoverageReport, GuidanceDecision
-from .journal import FileJournal, file_sha
-from .timing import submission_times
+from mirage.cluster.campaign import (
+    CONFIGURATIONS,
+    VERSIONS,
+    manifest_rows,
+    read_campaign,
+)
+from mirage.cluster.timing import submission_times
+from mirage.contracts import CoverageReport, GuidanceDecision
+from mirage.storage.journal import FileJournal, file_sha
 
 Cost = tuple[int | None, bool]
 SOURCES = frozenset(("co", "forward", "backward"))

@@ -7,7 +7,7 @@ from typing import cast
 import pytest
 import torch
 
-from mirage.adapter import CentaurAdapter, CentaurBindings, using_centaur
+from mirage.centaur.adapter import CentaurAdapter, CentaurBindings, using_centaur
 from mirage.contracts import (
     ComparisonRequest,
     DeviceExecutionResult,
@@ -21,11 +21,11 @@ from mirage.contracts import (
 from mirage.contracts import (
     TestCase as Case,
 )
-from mirage.engine import Engine
-from mirage.journal import FileJournal
+from mirage.mutation.engine import Engine
+from mirage.mutation.policy import SearchPolicy, using_policy
+from mirage.mutation.state import inspect_tensor, same_partition
 from mirage.oracle import RepresentationOracle, gradient_inputs
-from mirage.policy import SearchPolicy, using_policy
-from mirage.state import inspect_tensor, same_partition
+from mirage.storage.journal import FileJournal
 
 X = ("args", 0)
 W = ("args", 1)
@@ -331,10 +331,10 @@ def test_vjp_interruption_preserves_forward(centaur, tmp_path, monkeypatch):
 def test_replay_recorded_group_not_search(centaur, tmp_path, monkeypatch):
     """FR-1/2 INV-10. Recreate one invocation with its saved placement and cotangents."""
     from mirage.analysis import summarize
+    from mirage.centaur.execution import case_id
+    from mirage.centaur.replay import replay_case
     from mirage.contracts import TransformationType as T
-    from mirage.execution import case_id
-    from mirage.registry import TRANSFORMATIONS
-    from mirage.replay import replay_case
+    from mirage.mutation.registry import TRANSFORMATIONS
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     original = fixture_case()
@@ -368,7 +368,7 @@ def test_replay_recorded_group_not_search(centaur, tmp_path, monkeypatch):
 
 def test_unsupported_observations_are_not_mismatches():
     """FR-2 INV-16. Unsupported on only one side is still a reason to skip."""
-    from mirage.wire import Unsupported
+    from mirage.storage.wire import Unsupported
 
     x = torch.ones(2)
     for a, b in (
@@ -567,9 +567,9 @@ def test_delayed_device_error_retains_reachability_and_raw_status(
     centaur, tmp_path, monkeypatch
 ):
     """Parallel FR-5/6. A simulated async fault has no inferred CO classification."""
-    from mirage.adapter import _submit
     from mirage.analysis import summarize
-    from mirage.execution import Capture, CaseLog
+    from mirage.centaur.adapter import _submit
+    from mirage.centaur.execution import Capture, CaseLog
 
     oracle, _, _ = centaur
     case = fixture_case()
@@ -714,8 +714,8 @@ def test_dtype_tolerance_gate():
 @pytest.mark.parametrize("before_commit", [True, False])
 def test_materialization_interruption(centaur, tmp_path, monkeypatch, before_commit):
     """Parallel FR-6. Restore durable device slots or exclude a lost materialization once."""
-    from mirage import adapter as module
     from mirage.analysis import summarize
+    from mirage.centaur import adapter as module
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     case = fixture_case()
@@ -842,8 +842,8 @@ def test_materialization_dtype_failure_is_not_worker_failure(
 
 def test_reference_execution_ids_and_upstream_seed(centaur, tmp_path, monkeypatch):
     """Parallel FR-5 D2. Reused forward and VJP evidence points to the actual calls."""
+    from mirage.centaur.execution import case_id
     from mirage.contracts import digest
-    from mirage.execution import case_id
 
     case = fixture_case()
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -896,7 +896,7 @@ def test_reference_execution_ids_and_upstream_seed(centaur, tmp_path, monkeypatc
 
 def test_compatibility_recovery_probe_with_fixture(centaur, tmp_path, monkeypatch):
     """Parallel D6 functional gate. Controlled graph loss, continuation, direct triage."""
-    from mirage import environment
+    from mirage.cluster import environment
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     case = fixture_case()
@@ -914,8 +914,8 @@ def test_recorded_program_boundary_and_replay_validation(
     centaur, tmp_path, monkeypatch
 ):
     """Architecture §1, Milestone INV-5/10. Validate build/probe and reject a different callable."""
-    from mirage.execution import CENTAUR_REVISION, Capture, CaseLog, case_id
-    from mirage.replay import replay_case
+    from mirage.centaur.execution import CENTAUR_REVISION, Capture, CaseLog, case_id
+    from mirage.centaur.replay import replay_case
 
     _, utils, calls = centaur
     case = fixture_case()
@@ -959,8 +959,8 @@ def test_replay_validates_upstreams_before_vjp(centaur, monkeypatch, tmp_path, i
     """Milestone INV-10/14. An incompatible saved VJP vector cannot be regenerated or broadcast."""
     from typing import Any
 
-    from mirage.execution import case_id
-    from mirage.replay import replay_case
+    from mirage.centaur.execution import case_id
+    from mirage.centaur.replay import replay_case
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     case = fixture_case()
@@ -1046,7 +1046,7 @@ def test_mutating_backward_does_not_contaminate_pair(centaur, tmp_path, monkeypa
 def test_ineligible_gradient_group_skips_only_backward(centaur, monkeypatch, tmp_path):
     """Milestone FR-2 INV-16. Unsupported gradient layout retains the original-mode result."""
     from mirage.analysis import summarize
-    from mirage.groups import Inapplicable
+    from mirage.mutation.groups import Inapplicable
 
     def ineligible(*args):
         raise Inapplicable("unsupported shared gradient layout")
@@ -1107,8 +1107,8 @@ def test_complex_vjp_unmutated_argument(centaur, monkeypatch):
 
 def test_materialization_resource_failure_has_evidence(centaur, monkeypatch, tmp_path):
     """Parallel FR-5/6. A fatal materialization preserves the error without a second attempt."""
-    from mirage import adapter
     from mirage.analysis import summarize
+    from mirage.centaur import adapter
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     calls = []
@@ -1148,8 +1148,8 @@ def test_materialization_resource_failure_has_evidence(centaur, monkeypatch, tmp
 @pytest.mark.parametrize("shared", [False, True])
 def test_noncontiguous_reference_and_fallback(centaur, tmp_path, monkeypatch, shared):
     """Milestone FR-2 INV-11. Prefer contiguous, preserve a shared expanded byte partition."""
-    from mirage.execution import case_id
-    from mirage.replay import replay_case
+    from mirage.centaur.execution import case_id
+    from mirage.centaur.replay import replay_case
 
     _, utils, _ = centaur
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -1282,8 +1282,8 @@ def test_no_ro_verdict_after_comparison_interrupted(centaur, tmp_path, monkeypat
 @pytest.mark.parametrize("change", ["alias", "grad", "extent"])
 def test_replay_reports_semantic_input_drift(centaur, monkeypatch, tmp_path, change):
     """Milestone INV-10/11. Data equality cannot hide changed gradient, storage or alias facts."""
-    from mirage.execution import case_id
-    from mirage.replay import replay_case
+    from mirage.centaur.execution import case_id
+    from mirage.centaur.replay import replay_case
 
     _, utils, _ = centaur
     base = torch.arange(4.0).reshape(2, 2)
@@ -1325,12 +1325,18 @@ def test_worker_frozen_input_to_analysis(centaur, monkeypatch, tmp_path, scenari
     import time
     from dataclasses import asdict
 
-    from mirage import environment, worker
     from mirage.analysis import analyze
-    from mirage.campaign import PHASES, VERSIONS, CampaignConfig, Item, freeze_campaign
+    from mirage.centaur.execution import version
+    from mirage.cluster import environment, worker
+    from mirage.cluster.campaign import (
+        PHASES,
+        VERSIONS,
+        CampaignConfig,
+        Item,
+        freeze_campaign,
+    )
     from mirage.contracts import canonical
-    from mirage.execution import version
-    from mirage.wire import pack, sha
+    from mirage.storage.wire import pack, sha
 
     def save(name, value):
         path = tmp_path / name

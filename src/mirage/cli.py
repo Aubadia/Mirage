@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .campaign import (
+from mirage.cluster.campaign import (
     EXCLUSIONS,
     PHASES,
     VERSIONS,
@@ -20,9 +20,9 @@ from .campaign import (
     manifest_rows,
     read_campaign,
 )
-from .contracts import canonical
-from .journal import FileJournal, atomic_json, file_sha
-from .policy import SearchPolicy
+from mirage.contracts import canonical
+from mirage.mutation.policy import SearchPolicy
+from mirage.storage.journal import FileJournal, atomic_json, file_sha
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -138,7 +138,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _init(folder: Path, output_root: Path, api_list: Path | None = None) -> None:
-    from .corpus import read_apis
+    from mirage.centaur.corpus import read_apis
 
     names = read_apis(api_list) if api_list else ["torch.matmul"]
     if not names:
@@ -227,18 +227,18 @@ def dispatch(argv: list[str]) -> int:
     try:
         if command in ("prepare", "preflight", "replay"):
             if not args._isolated:
-                from .sandbox import auxiliary
+                from mirage.cluster.sandbox import auxiliary
 
                 auxiliary(args)
                 return 0
-            from .worker import _limits
+            from mirage.cluster.worker import _limits
 
             _limits()
         if command == "init":
             _init(args.directory, args.output_root, args.apis)
             print(args.directory / "campaign.json")
         elif command == "preflight":
-            from .environment import preflight
+            from mirage.cluster.environment import preflight
 
             prefix = (
                 tuple(json.loads(args.isolation_prefix.read_text()))
@@ -255,7 +255,7 @@ def dispatch(argv: list[str]) -> int:
                 gpu_memory_gib=args.gpu_memory_gib,
             )
         elif command == "prepare":
-            from .corpus import freeze_corpus, read_apis
+            from mirage.centaur.corpus import freeze_corpus, read_apis
 
             root = args.centaur_root.resolve()
             os.environ["MIRAGE_CENTAUR_ROOT"] = str(root)
@@ -278,7 +278,7 @@ def dispatch(argv: list[str]) -> int:
                     }
                 )
         elif command == "pilot-report":
-            from .pilot import pilot_report
+            from mirage.cluster.pilot import pilot_report
 
             _show(
                 pilot_report(
@@ -293,15 +293,15 @@ def dispatch(argv: list[str]) -> int:
                 args.output,
             )
         elif command in ("run", "resume"):
-            from .scheduler import launch_node
+            from mirage.cluster.scheduler import launch_node
 
             launch_node(args.root.resolve())
         elif command == "_gpu":
-            from .scheduler import gpu_step
+            from mirage.cluster.scheduler import gpu_step
 
             gpu_step(args.root.resolve(), args.queue, args.gpu)
         elif command == "_worker":
-            from .worker import worker
+            from mirage.cluster.worker import worker
 
             return worker(args.root.resolve(), Item.parse(args.item))
         elif command == "status":
@@ -320,11 +320,11 @@ def dispatch(argv: list[str]) -> int:
                 counts[status] = counts.get(status, 0) + 1
             _show(counts)
         elif command == "analyze":
-            from .analysis import analyze
+            from mirage.analysis import analyze
 
             _show(analyze(args.root.resolve(), args.confirmations), args.output)
         elif command == "replay":
-            from .replay import replay
+            from mirage.centaur.replay import replay
 
             atomic_json(
                 args.output,

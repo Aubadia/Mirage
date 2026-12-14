@@ -76,7 +76,7 @@ Without `--apis`, `init` uses only `torch.matmul` as an example. Supply the comp
 
 | Editable setting | Default and interpretation |
 | --- | --- |
-| `transforms`, `candidate_limit` | All 40 enum names, up to 32 distinct parameter mappings per operation. See [ordered choices](../src/mirage/transformations.py). |
+| `transforms`, `candidate_limit` | All 40 enum names, up to 32 distinct parameter mappings per operation. See [ordered choices](../src/mirage/mutation/transformations.py). |
 | `reverse_dimensions`, `narrow_padding`, `select_extent` | Ascending dimensions, two padding elements on the first selected axis and extent two for selection. Narrow tries starts 0, 1, 2. |
 | `fill`, `shifts`, `diagonal_offsets` | Zero fill, roll shifts 1 then −1, diagonal offsets 0, 1, −1. |
 | `preimage_limit`, `alias_storage_limit` | 16,777,216 elements each. These bounds apply to working buffers and alias placement. |
@@ -85,7 +85,7 @@ Without `--apis`, `init` uses only `torch.matmul` as an example. Supply the comp
 | Formal search | Seed 42, length at most 5, 256 paths per primary, 32 reverse branches per path, one CPU thread per worker. An empty tensor issues no paths. |
 | Pilot | Sampling seed 0, up to 20 source rows per sampled API, initially 16 GiB per worker. Provisional heartbeat interval 5 s, heartbeat timeout 60 s, phase timeouts 600 s. |
 
-Adjust the [policy](../src/mirage/policy.py) before the first pilot. A policy change requires a new pilot and campaign. The setup files remain editable. Each frozen campaign has its own copies, checksums and selected IDs.
+Adjust the [policy](../src/mirage/mutation/policy.py) before the first pilot. A policy change requires a new pilot and campaign. The setup files remain editable. Each frozen campaign has its own copies, checksums and selected IDs.
 
 ## 3. Freeze the corpus and check compatibility
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from mirage.analysis import attribution, matched_prefix, ratio
-from mirage.campaign import (
+from mirage.cluster.campaign import (
     CONFIGURATIONS,
     PHASES,
     VERSIONS,
@@ -20,10 +20,10 @@ from mirage.campaign import (
     read_campaign,
     select_cases,
 )
-from mirage.journal import FileJournal
-from mirage.placement import fit_cost, pilot_apis, simulate
-from mirage.policy import SearchPolicy
-from mirage.scheduler import ProgressMonitor, check_allocation
+from mirage.cluster.placement import fit_cost, pilot_apis, simulate
+from mirage.cluster.scheduler import ProgressMonitor, check_allocation
+from mirage.mutation.policy import SearchPolicy
+from mirage.storage.journal import FileJournal
 
 
 def write_json(path, data):
@@ -265,7 +265,7 @@ def test_cli_no_launch_and_no_torch_in_supervisor():
 
 def test_pilot_worker_count():
     """Parallel validation. Exclude divergences and unsafe memory, break ties by W."""
-    from mirage.pilot import choose_workers
+    from mirage.cluster.pilot import choose_workers
 
     assert (
         choose_workers(
@@ -310,7 +310,7 @@ def test_analysis_budget_union_and_projection(config, tmp_path):
     """Milestone RQ1/2, Parallel FR-7 E2E. Published per-API example and evidence unions."""
     from mirage.analysis import analyze
     from mirage.cli import dispatch
-    from mirage.journal import file_sha
+    from mirage.storage.journal import file_sha
 
     matrix = {
         "torch.a": ([2, 2, 2], [2, 2, 1, 2]),
@@ -460,7 +460,7 @@ def test_analysis_budget_union_and_projection(config, tmp_path):
 
 def test_pilot_stage_constraints_and_placement(config):
     """Parallel FR-2/3, Validation. Match sampled counts and stage resources."""
-    from mirage.placement import evaluate_placement
+    from mirage.cluster.placement import evaluate_placement
 
     for stage, opts in (
         ("sweep", {"nodes": 2}),
@@ -518,8 +518,8 @@ def test_pilot_stage_constraints_and_placement(config):
 
 def _mock_stage(config, stage, *, different=False, stop=False):
     """Build a journal fixture with measurements only, never execute a target."""
-    from mirage.campaign import manifest_rows
-    from mirage.journal import file_sha
+    from mirage.cluster.campaign import manifest_rows
+    from mirage.storage.journal import file_sha
 
     root = freeze_campaign(config, stage=stage)
     for item, _ in manifest_rows(root):
@@ -585,7 +585,7 @@ def _mock_stage(config, stage, *, different=False, stop=False):
 def test_pilot_decision_and_formal_admission(config, tmp_path):
     """Parallel validation E2E. Physical sweeps, held-out fallback and distinct recovery evidence."""
     from mirage.cli import dispatch
-    from mirage.pilot import pilot_report
+    from mirage.cluster.pilot import pilot_report
 
     for path in config.environments.values():
         env = json.loads(path.read_bytes())
@@ -677,8 +677,8 @@ def test_pilot_decision_and_formal_admission(config, tmp_path):
 
 def test_measured_pilot_window_and_overhead(config):
     """Parallel D6. Keep overhead outside item models and predict it exactly once."""
-    from mirage.journal import file_sha
-    from mirage.pilot import pilot_report
+    from mirage.cluster.pilot import pilot_report
+    from mirage.storage.journal import file_sha
 
     base = replace(config, nodes=1)
     sweep = _mock_stage(replace(base, name="sweep-one"), "sweep")
@@ -714,9 +714,9 @@ def test_measured_pilot_window_and_overhead(config):
 
 def test_pilot_rejects_wrong_corpus_id(config):
     """Parallel FR-3/7. Counts alone cannot validate the sequence of verified source IDs."""
-    from mirage.campaign import manifest_rows
-    from mirage.journal import file_sha
-    from mirage.pilot import _measure
+    from mirage.cluster.campaign import manifest_rows
+    from mirage.cluster.pilot import _measure
+    from mirage.storage.journal import file_sha
 
     root = freeze_campaign(replace(config, nodes=1), stage="sweep")
     item = next(manifest_rows(root))[0].item_id()
@@ -780,7 +780,7 @@ def test_manifest_checks_pinned_centaur_contents(config):
 @pytest.mark.parametrize("field", ["availability", "isolation_prefix", "preflight"])
 def test_pilot_binds_complete_environment_record(config, tmp_path, field):
     """Parallel FR-1/5. A changed gate or launcher cannot reuse previously measured evidence."""
-    from mirage.pilot import pilot_report
+    from mirage.cluster.pilot import pilot_report
 
     base = replace(config, nodes=1)
     one = _mock_stage(replace(base, name="control"), "sweep")

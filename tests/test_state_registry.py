@@ -12,13 +12,13 @@ from hypothesis import strategies as st
 
 from mirage.contracts import PathSpec, TensorRelationship
 from mirage.contracts import TransformationType as T
-from mirage.coverage import (
+from mirage.mutation.coverage import (
     representation_class,
     representation_hash,
     representation_key,
 )
-from mirage.policy import SearchPolicy, using_policy
-from mirage.registry import (
+from mirage.mutation.policy import SearchPolicy, using_policy
+from mirage.mutation.registry import (
     TRANSFORMATIONS,
     backward_construct,
     exact_equal,
@@ -27,7 +27,7 @@ from mirage.registry import (
     prepare_source,
     validate_result,
 )
-from mirage.state import inspect_tensor, same_partition
+from mirage.mutation.state import inspect_tensor, same_partition
 
 
 def test_readonly_state_and_byte_relationships():
@@ -273,7 +273,7 @@ def test_crash_preserves_first_branch(monkeypatch):
 
 def test_interrupted_operation_vs_storage_error(monkeypatch):
     """Registry FR-1. Keep earlier evidence on interruption and propagate sink failures."""
-    from mirage.registry import RegistryHooks, registry_hooks
+    from mirage.mutation.registry import RegistryHooks, registry_hooks
 
     cls = type(TRANSFORMATIONS[T.NARROW])
     original = cls.apply
@@ -365,7 +365,7 @@ def test_small_layout_matrix(mode):
 @pytest.mark.parametrize("n", [0, 1])
 def test_logical_digest_degenerate_stride(n):
     """Milestone FR-1/2. Degenerate dimensions permit arbitrary strides at the API boundary."""
-    from mirage.state import logical_digest
+    from mirage.mutation.state import logical_digest
 
     data = torch.tensor([2.0])
     old = logical_digest(data[:n])
