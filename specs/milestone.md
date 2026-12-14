@@ -230,7 +230,12 @@ class CentaurAdapter:
         ...
 
     def run(
-        self, api: str, *, mutation: bool = True, co: bool = True, ro: bool = True,
+        self,
+        api: str,
+        *,
+        mutation: bool = True,
+        co: bool = True,
+        ro: bool = True,
         cases: Iterable[TestCase] | None = None,
         journal: RunJournal | None = None,
     ) -> Iterator[TestResult]:

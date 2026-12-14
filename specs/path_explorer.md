@@ -195,7 +195,8 @@ A proposal is a pure function of the current context and strategy state. Repeate
 ```python
 class GreedyCoverageStrategy:
     def __init__(
-        self, criterion: Literal["PAIRWISE", "EXHAUSTIVE"] = "PAIRWISE",
+        self,
+        criterion: Literal["PAIRWISE", "EXHAUSTIVE"] = "PAIRWISE",
         seed: int = 0,
     ) -> None:
         """Select by unseen nodes and pairs, or by exhaustive set order."""
@@ -210,7 +211,9 @@ class RandomStrategy:
 
 class BanditStrategy:
     def __init__(
-        self, seed: int = 0, *,
+        self,
+        seed: int = 0,
+        *,
         suffix_depth: Literal[1, 2, "full", "adaptive"] = "adaptive",
         coverage_guidance: bool = True,
     ) -> None:
@@ -358,8 +361,12 @@ For 40 types and maximum length 5, the number of possible ordered paths is $\sum
 ```python
 strategy = BanditStrategy(seed=0)  # one worker, shared across eligible primaries
 explorer = PathExplorer(
-    inspect_tensor(a, references=refs), transforms, strategy,
-    seed=primary_seed, max_length=5, path_budget=256,
+    inspect_tensor(a, references=refs),
+    transforms,
+    strategy,
+    seed=primary_seed,
+    max_length=5,
+    path_budget=256,
 )
 kept = []
 records = []

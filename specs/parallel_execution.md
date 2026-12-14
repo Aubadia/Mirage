@@ -52,8 +52,12 @@ from typing import Literal
 
 # TorchVersion, MutationConfig and RunJournal are defined in Milestone FR-1.
 ProgressPhase = Literal[
-    "materialization", "mutation", "original_execution",
-    "gradient_execution", "comparison", "checkpoint",
+    "materialization",
+    "mutation",
+    "original_execution",
+    "gradient_execution",
+    "comparison",
+    "checkpoint",
 ]
 
 
@@ -256,8 +260,12 @@ engine = Engine(strategy_seed=config.seed)
 adapter = CentaurAdapter(engine, mutation_config)
 search = item.configuration != "centaur"
 for result in adapter.run(
-    item.api, mutation=search, co=True, ro=search,
-    cases=frozen_cases, journal=journal,
+    item.api,
+    mutation=search,
+    co=True,
+    ro=search,
+    cases=frozen_cases,
+    journal=journal,
 ):
     notify_supervisor(case_id(result.case))  # The Adapter has committed the result.
 ```

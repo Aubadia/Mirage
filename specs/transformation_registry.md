@@ -17,15 +17,25 @@ import torch
 Params = Mapping[str, object]
 PathParams = tuple[Params, ...]
 Termination = Literal[
-    "candidates_exhausted", "budget_exhausted", "resource_limit", "environment", "crashed"
+    "candidates_exhausted",
+    "budget_exhausted",
+    "resource_limit",
+    "environment",
+    "crashed",
 ]
 ExecutionPhase = Literal[
     "backward", "prepare", "forward", "alias_reconstruction", "inspect", "validate"
 ]
 FailureCategory = Literal[
-    "inapplicable", "no_candidates", "alias_conflict", "validation_failed",
-    "candidates_exhausted", "budget_exhausted", "resource_limit",
-    "environment", "unexpected"
+    "inapplicable",
+    "no_candidates",
+    "alias_conflict",
+    "validation_failed",
+    "candidates_exhausted",
+    "budget_exhausted",
+    "resource_limit",
+    "environment",
+    "unexpected",
 ]
 
 
@@ -146,7 +156,9 @@ class Transformation(Protocol):
         """Return the finite ordered choices for this output, empty if inapplicable."""
         ...
 
-    def construct_preimage(self, output_tensor: torch.Tensor, params: Params) -> torch.Tensor:
+    def construct_preimage(
+        self, output_tensor: torch.Tensor, params: Params
+    ) -> torch.Tensor:
         """Build one preimage. Reject infeasible constraints with ValueError."""
         ...
 

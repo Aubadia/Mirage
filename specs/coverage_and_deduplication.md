@@ -61,7 +61,11 @@ class CoverageTracker:
         ...
 
     def unseen_count(
-        self, length: int, *, suffix: tuple[TransformationType, ...] = (), target: PathSpec | None = None
+        self,
+        length: int,
+        *,
+        suffix: tuple[TransformationType, ...] = (),
+        target: PathSpec | None = None,
     ) -> int:
         """Count unseen orders of this length ending in suffix, or orders of target.
 
@@ -131,12 +135,21 @@ def representation_class(state: RepresentationState) -> RepresentationClass:
 
 ```python
 (
-    state.shape, state.stride, state.storage_offset,
-    str(state.dtype), str(state.device), str(state.layout),
-    state.is_contiguous, state.is_channels_last_contiguous,
-    state.is_channels_last_3d_contiguous, state.is_non_overlapping_and_dense,
-    state.has_internal_overlap, state.is_conj, state.is_neg,
-    state.is_pinned, state.is_view,
+    state.shape,
+    state.stride,
+    state.storage_offset,
+    str(state.dtype),
+    str(state.device),
+    str(state.layout),
+    state.is_contiguous,
+    state.is_channels_last_contiguous,
+    state.is_channels_last_3d_contiguous,
+    state.is_non_overlapping_and_dense,
+    state.has_internal_overlap,
+    state.is_conj,
+    state.is_neg,
+    state.is_pinned,
+    state.is_view,
 )
 ```
 
@@ -150,7 +163,9 @@ import json
 
 payload = json.dumps(
     ["mirage-repr-v1", representation_key(state)],
-    separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    separators=(",", ":"),
+    ensure_ascii=True,
+    allow_nan=False,
 ).encode("utf-8")
 digest = hashlib.sha256(payload).hexdigest()
 ```
