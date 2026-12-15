@@ -7,6 +7,7 @@ import fcntl
 import json
 import math
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -27,8 +28,16 @@ from mirage.cluster.campaign import (
     manifest_rows,
     read_campaign,
 )
+from mirage.cluster.provenance import PACKAGE, verify_sources
 from mirage.cluster.timing import submission
-from mirage.storage.journal import FileJournal, Key, atomic_write, file_sha
+from mirage.storage.buffers import coalesce
+from mirage.storage.journal import (
+    FileJournal,
+    ItemFinalized,
+    Key,
+    atomic_write,
+    file_sha,
+)
 
 _STOP = threading.Event()
 
@@ -155,6 +164,10 @@ def _monitor(proc: subprocess.Popen, clock: ProgressMonitor) -> tuple[int, str |
         raise RuntimeError("missing supervision pipe")
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
+    # Poll wakes as soon as the worker has data. Blind sleeps can block a
+    # writer behind a full pipe even when CPUs and the GPU are idle.
+    ready = select.poll()
+    ready.register(fd, select.POLLIN)
     pending = b""
     warning = None
     while proc.poll() is None:
@@ -190,15 +203,19 @@ def _monitor(proc: subprocess.Popen, clock: ProgressMonitor) -> tuple[int, str |
             _stop_process(proc)
             return proc.returncode, timeout
         if not block:
-            time.sleep(0.05)
+            ready.poll(50)
     return proc.returncode, None
 
 
-def _complete(directory: Path, item: Item, campaign: str) -> bool:
+def _complete(
+    directory: Path, item: Item, campaign: str, *, pool: Path | None = None
+) -> bool:
     if not (directory / "DONE").exists():
         return False
     with FileJournal(directory, "check", readonly=True) as journal:
         journal.verify_binding(item.item_id(), campaign)
+        if pool is not None:
+            coalesce(journal.frozen_buffers(), pool)
         return journal.finalized()
 
 
@@ -260,7 +277,7 @@ def _supervise(config: CampaignConfig, item: Item, directory: Path) -> None:
     campaign = file_sha(config.root / "campaign.json")
     if _complete(directory, item, campaign):
         return
-    with FileJournal(directory, "reconcile") as journal:
+    with FileJournal(directory, "reconcile", streaming=True) as journal:
         journal.verify_binding(item.item_id(), campaign)
         if saved := journal.load(("executions", "final")):
             journal.finalize(saved["summary"])
@@ -292,7 +309,9 @@ def _supervise(config: CampaignConfig, item: Item, directory: Path) -> None:
                 finally:
                     if proc.poll() is None:
                         _stop_process(proc)
-        if _complete(directory, item, campaign):
+        # Only the supervisor of a freshly exited worker may deduplicate.
+        # Status checks and previously finalized items stay read-only.
+        if _complete(directory, item, campaign, pool=config.root / ".buffers"):
             return
         external = _STOP.is_set() or expired == "external" or code == 75
         reason = (
@@ -306,7 +325,9 @@ def _supervise(config: CampaignConfig, item: Item, directory: Path) -> None:
             if code == 70
             else "crash"
         )
-        with FileJournal(directory, "supervisor") as journal:
+        with FileJournal(
+            directory, "supervisor", streaming=True, lease_timeout=10.0
+        ) as journal:
             journal.verify_binding(item.item_id(), campaign)
             if saved := journal.load(("executions", "final")):
                 journal.finalize(saved["summary"])
@@ -390,7 +411,13 @@ def supervise(config: CampaignConfig, item: Item) -> None:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        _supervise(config, item, directory)
+        try:
+            _supervise(config, item, directory)
+        except ItemFinalized:
+            # The previous child may have completed after the check but
+            # before releasing its lease. Validate that exact binding and DONE.
+            if not _complete(directory, item, file_sha(config.root / "campaign.json")):
+                raise
 
 
 def _serve_slot(config: CampaignConfig, queue: Path, gpu: int, slot: int) -> None:
@@ -412,6 +439,7 @@ def _serve_slot(config: CampaignConfig, queue: Path, gpu: int, slot: int) -> Non
 def gpu_step(root: Path, queue: Path, gpu: int) -> None:
     """Run exactly W independent process slots on this step's sole visible GPU."""
     config = read_campaign(root)
+    verify_sources(json.loads(p.read_bytes()) for p in config.environments.values())
     _signals()
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     cpus = int(os.getenv("SLURM_CPUS_PER_TASK", "0"))
@@ -424,6 +452,38 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
         raise ValueError(
             "expected one visible Slurm GPU and the manifest CPU allocation"
         )
+    if config.pilot:
+        # Device capacity alone can hide resident allocations on a newly
+        # assigned GPU. Check once before any of this step's workers starts.
+        query = [
+            "nvidia-smi",
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+        ]
+        free = subprocess.check_output(query, text=True, timeout=15).splitlines()
+        if len(free) > 1:
+            # CUDA ordinals can be remapped. A wider NVML listing requires
+            # the step's physical GPU identity, never the queue slot number.
+            physical = (
+                visible
+                if visible.startswith("GPU-")
+                else os.environ.get("SLURM_STEP_GPUS", "")
+            )
+            if physical and "," not in physical:
+                free = subprocess.check_output(
+                    [*query, "-i", physical], text=True, timeout=15
+                ).splitlines()
+        margin = (
+            json.loads(config.pilot_evidence.read_bytes())["headroom_gib"]
+            if config.pilot_evidence
+            else max(
+                json.loads(p.read_bytes()).get("headroom_gib", 2.0)
+                for p in config.environments.values()
+            )
+        )
+        required = 1024 * (config.workers_per_gpu * config.gpu_memory_gib + margin)
+        if len(free) != 1 or int(free[0]) < required:
+            raise ValueError("insufficient free GPU memory or unverifiable headroom")
     with ThreadPoolExecutor(max_workers=config.workers_per_gpu) as executor:
         futures = [
             executor.submit(_serve_slot, config, queue, gpu, i)
@@ -442,15 +502,30 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
 
 
 def srun_command(config: CampaignConfig, queue: Path, gpu: int) -> list[str]:
+    """Request one independent step without inheriting the entire node allocation."""
     cpus = config.workers_per_gpu * config.threads_per_worker + 1
+    memory = []
+    node_mib = int(os.environ.get("SLURM_MEM_PER_NODE", "0"))
+    if node_mib > 0:
+        # Slurm interprets --mem=0 as all memory, never round a share down to zero.
+        share = node_mib // config.gpus_per_node
+        if not share:
+            raise ValueError("insufficient node memory for GPU steps")
+        memory = [f"--mem={share}M"]
     return [
         "srun",
         "--exclusive",
         "--exact",
         "--nodes=1",
         "--ntasks=1",
+        "--gpus-per-node=1",
         "--gpus-per-task=1",
+        *memory,
         f"--cpus-per-task={cpus}",
+        "env",
+        f"PYTHONPATH={PACKAGE.parent}",
+        "PYTHONNOUSERSITE=1",
+        "PYTHONSAFEPATH=1",
         sys.executable,
         "-m",
         "mirage",
@@ -485,6 +560,7 @@ def launch_node(root: Path) -> None:
     )
     if not jobs:
         return
+    verify_sources(json.loads(p.read_bytes()) for p in config.environments.values())
     _signals()
     with submission(root, campaign, node) as stats:
         _run_steps(config, jobs, stats)
@@ -524,7 +600,7 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
                         released = time.monotonic()
                     atomic_write(request.with_suffix(".task"), name.encode())
                 time.sleep(0.05)
-            if any(p.wait() for p in steps) and not _STOP.is_set():
+            if any(p.wait() for p in steps):
                 raise RuntimeError("GPU step terminated abnormally")
         finally:
             for step in steps:

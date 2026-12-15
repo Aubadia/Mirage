@@ -18,6 +18,7 @@ from mirage.contracts import (
 )
 from mirage.errors import infrastructure
 from mirage.mutation.policy import policy
+from mirage.storage.wire import cpu_byte_view
 
 K = TypeVar("K", bound=Hashable)
 UNKNOWN: Undetermined = "undetermined"
@@ -253,11 +254,17 @@ def logical_digest(t: torch.Tensor) -> str:
         x = x.clone(memory_format=torch.contiguous_format)
     raw = x.view(torch.uint8).cpu()
     h = hashlib.sha256(str((tuple(t.shape), str(t.dtype), str(t.device))).encode())
-    try:
-        h.update(raw.numpy().tobytes())
-    except RuntimeError:
-        h.update(bytes(raw.tolist()))
+    h.update(cpu_byte_view(raw))
     return h.hexdigest()
+
+
+_BITS = {
+    torch.float16: torch.int16,
+    torch.bfloat16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+    torch.complex64: torch.int64,
+}
 
 
 def exact_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -266,7 +273,36 @@ def exact_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
         return False
     if a is b:
         return True
-    x, y = (t.detach().resolve_conj().resolve_neg() for t in (a, b))
+    x, y = a, b
+    bits = _BITS.get(x.dtype)
+    # A mismatching corner rejects many large broadcast/repeat inverses
+    # without materializing either input. A match never establishes equality.
+    # Keep scalar reads off accelerators. Complex CPU negation can resolve
+    # signed zeros differently in scalar and vector kernels, so resolve such
+    # views at full size before selecting the corner.
+    if (
+        x.device.type == "cpu"
+        and (bits is not None or x.dtype == torch.complex128)
+        and x.numel() >= 65_536
+    ):
+        if x.is_complex():
+            if x.is_neg():
+                x = x.detach().resolve_conj().resolve_neg()
+            if y.is_neg():
+                y = y.detach().resolve_conj().resolve_neg()
+        last = (-1,) * x.ndim
+        if not exact_equal(x.detach()[last], y.detach()[last]):
+            return False
+    x, y = (t.detach().resolve_conj().resolve_neg() for t in (x, y))
+    # A same-width bit view handles arbitrary strides without materializing
+    # masks. A negative result still needs componentwise NaN and zero checks.
+    if bits is not None and torch.equal(x.view(bits), y.view(bits)):
+        return True
+    if x.dtype == torch.complex128 and torch.equal(
+        torch.view_as_real(x).view(torch.int64),
+        torch.view_as_real(y).view(torch.int64),
+    ):
+        return True
     if x.is_complex():
         return exact_equal(x.real, y.real) and exact_equal(x.imag, y.imag)
     if not x.is_floating_point():

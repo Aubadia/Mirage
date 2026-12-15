@@ -129,12 +129,16 @@ def validate_result(
     )
 
 
-def _private(t: torch.Tensor) -> torch.Tensor:
+def _check_snapshot(t: torch.Tensor) -> None:
     if (
         max(t.numel(), t.untyped_storage().nbytes() // t.element_size())
         > policy().preimage_limit
     ):
         raise ResourceLimit("working snapshot exceeds preimage limit")
+
+
+def _private(t: torch.Tensor) -> torch.Tensor:
+    _check_snapshot(t)
     return copy_group({0: t})[0]
 
 
@@ -284,8 +288,14 @@ class _Search:
     ) -> ValidatedCandidate:
         trace = self.trace
         trace.phases.append("prepare")
-        # Isolate each leaf even if a contiguous preimage aliases a DFS ancestor.
-        source = prepare_source(_private(preimage))
+        # The DFS operates on private storage. A noncontiguous leaf already
+        # allocates an independent source during preparation. A contiguous
+        # one can alias an ancestor and needs its own copy before preparation.
+        if preimage.is_contiguous():
+            source = prepare_source(_private(preimage))
+        else:
+            _check_snapshot(preimage)
+            source = prepare_source(preimage)
         trace.source = inspect_tensor(source)
         trace.phases.append("forward")
         b = source

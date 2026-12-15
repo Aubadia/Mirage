@@ -1475,3 +1475,65 @@ def test_worker_frozen_input_to_analysis(centaur, monkeypatch, tmp_path, scenari
             == counts["device_executions"]
             == 1
         )
+
+
+def test_scatter_policy():
+    """Milestone FR-2 INV-12. Absolute storage coordinates depend on layout."""
+    excluded = SearchPolicy().representation_dependent
+    assert "torch.as_strided_scatter" in excluded
+    assert "torch.matmul" not in excluded
+
+
+def test_scatter_offset(centaur, monkeypatch, tmp_path):
+    """Milestone FR-1/2 E2E. Keep CO evidence but skip both RO modes for scatter."""
+    from mirage.analysis import summarize
+    from mirage.contracts import TransformationType as T
+
+    _, utils, _ = centaur
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    api = "torch.as_strided_scatter"
+    case = Case(
+        api, "scatter", {"input": torch.arange(3.0), "src": torch.tensor([42.0])}
+    )
+
+    def get_input(api, input_dict, **kwargs):
+        x = input_dict["input"].clone().reshape(3)
+        return {"args": [x, input_dict["src"], (1,), (1,), 0], "kwargs": {}}
+
+    utils.get_input = get_input
+    utils.get_func = lambda api, lib: torch.as_strided_scatter
+    adapter = CentaurAdapter(
+        Engine(), MutationConfig(path_budget=1, parameter_budget=3)
+    )
+    with (
+        using_policy(SearchPolicy(transforms=("narrow",))),
+        FileJournal(tmp_path, "scatter") as journal,
+    ):
+        original, *mutants = adapter.run(api, cases=[case], journal=journal)
+        counts = summarize(journal.events())["counts"]
+    assert torch.equal(
+        cast(torch.Tensor, original.executions[0].output),
+        torch.tensor([42.0, 1.0, 2.0]),
+    )
+    offsets = []
+    for result in mutants:
+        assert isinstance(result.case, MutationCase)
+        variant = result.case.variant
+        if variant.primary != X:
+            continue
+        assert variant.replay.path == (T.NARROW,)
+        obs = result.executions[0]
+        assert obs.reached_api and obs.return_code == 0
+        offsets.append(obs.input_states[X].storage_offset)
+        assert torch.equal(variant.replacements[X], torch.arange(3.0))
+        assert torch.equal(cast(torch.Tensor, obs.output), torch.arange(3.0))
+        verdict = result.representation_result
+        assert (
+            verdict and verdict.forward.status == verdict.backward.status == "skipped"
+        )
+        assert verdict.forward.reason and verdict.backward.reason
+    assert offsets == [1, 2] and torch.equal(
+        cast(torch.Tensor, case.input_dict["input"]), torch.arange(3.0)
+    )
+    assert counts["co_evaluations"] == 1 + len(mutants)
+    assert counts["gradient_forwards"] == counts["vjp_calls"] == counts["suspects"] == 0

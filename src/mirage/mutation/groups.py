@@ -90,6 +90,29 @@ def allocate(t: torch.Tensor, n: int) -> torch.Tensor:
     return torch.zeros(n, device=t.device, dtype=t.dtype, pin_memory=t.is_pinned())
 
 
+def _clone_storage(t: torch.Tensor) -> torch.Tensor:
+    """Copy all bytes once, including padding invisible to the typed views."""
+    storage = t.untyped_storage()
+    size = storage.nbytes()
+    tail = size % t.element_size()
+    src = (
+        torch.empty(0, device=t.device, dtype=torch.uint8).set_(
+            storage, 0, (size,), (1,)
+        )
+        if tail
+        else physical(t)
+    )
+    # Preserve page locking explicitly on pinned host allocations.
+    copied = (
+        torch.empty(
+            src.shape, dtype=src.dtype, device=src.device, pin_memory=True
+        ).copy_(src)
+        if t.is_pinned()
+        else src.clone()
+    )
+    return copied[:-tail].view(t.dtype) if tail else copied
+
+
 def copy_group[K: Hashable](
     inputs: Mapping[K, torch.Tensor], *, gradients: bool = False
 ) -> dict[K, torch.Tensor]:
@@ -103,8 +126,7 @@ def copy_group[K: Hashable](
                 raise Inapplicable("need materialized, ordinary strided tensors")
             sid = t.untyped_storage()._cdata
             if sid not in bases:
-                src = physical(t)
-                bases[sid] = allocate(t, src.numel()).copy_(src)
+                bases[sid] = _clone_storage(t)
             if t.dtype != bases[sid].dtype:
                 raise Inapplicable("mixed dtype storage group")
             desc = Descriptor.of(t)

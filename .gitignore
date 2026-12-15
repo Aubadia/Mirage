@@ -19,6 +19,17 @@ venv/
 *.egg-info/
 .eggs/
 
+# Experiment artifacts, archived report builds and scheduler logs
+/result/
+/technical_report/build/
+/technical_report/cache/
+/technical_report/data/
+/technical_report/figures/*.png
+/technical_report/figures/*.pdf
+/technical_report/tools/
+/technical_report/validation/
+/slurm-*.out
+
 # Coverage reports
 .coverage
 .coverage.*

@@ -16,13 +16,14 @@ from typing import Any
 
 import torch
 
+from mirage.centaur import CENTAUR_REVISION
 from mirage.centaur.execution import (
-    CENTAUR_REVISION,
     centaur,
     isolated,
     settings,
     version,
 )
+from mirage.cluster.provenance import PACKAGE, source_digest
 from mirage.contracts import MutationCase, MutationConfig, TestCase, TestResult, digest
 from mirage.mutation.policy import SearchPolicy, using_policy
 from mirage.oracle import TOLERANCES
@@ -30,16 +31,6 @@ from mirage.storage.journal import FileJournal, atomic_json, file_sha
 from mirage.storage.wire import pack, sha, unpack
 
 _UNAVAILABLE = (ImportError, ValueError, AttributeError)
-
-
-def _sources(folder: Path) -> str:
-    return digest(
-        [
-            (p.relative_to(folder).as_posix(), file_sha(p))
-            for p in sorted(folder.rglob("*.py"))
-            if "__pycache__" not in p.parts
-        ]
-    ).hex()
 
 
 def pinned_checkout(folder: Path) -> None:
@@ -116,12 +107,15 @@ def _identity(root: Path, device: dict[str, Any]) -> dict[str, Any]:
         "centaur_revision": CENTAUR_REVISION,
         "centaur_files": digest(
             [
-                *(_sources(root / name) for name in ("utils", "eval", "generator")),
+                *(
+                    source_digest(root / name)
+                    for name in ("utils", "eval", "generator")
+                ),
                 file_sha(root / "signatures.json"),
                 file_sha(root / "requirements.txt"),
             ]
         ).hex(),
-        "mirage_files": _sources(Path(__file__).resolve().parents[1]),
+        "mirage_files": source_digest(PACKAGE),
         "settings": flags,
     }
 
@@ -137,6 +131,8 @@ def verify_environment(env: dict[str, Any]) -> dict[str, Any]:
         or env.get("preflight", {}).get("status") != "passed"
     ):
         raise RuntimeError("worker fingerprint or compatibility gate mismatch")
+    # An item and a replay both use the exact checkout just fingerprinted.
+    os.environ["MIRAGE_CENTAUR_ROOT"] = env["centaur_root"]
     os.environ["MIRAGE_ENV_FINGERPRINT"] = env["fingerprint"]
     return device
 
@@ -145,7 +141,7 @@ def _filesystem(directory: Path) -> None:
     """Exercise mutual exclusion and recovery on the selected shared filesystem."""
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         path = Path(tmp)
-        with FileJournal(path, "preflight") as journal:
+        with FileJournal(path, "preflight", streaming=True) as journal:
             journal.commit(("executions", "probe"), {"event": "probe"})
             try:
                 with FileJournal(path, "other"):
@@ -179,7 +175,7 @@ def _check_recovery(
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         path = Path(tmp)
         try:
-            with FileJournal(path, "fixture", notify=interrupt) as j:
+            with FileJournal(path, "fixture", notify=interrupt, streaming=True) as j:
                 list(
                     CentaurAdapter(Engine(), config).run(
                         case.api, cases=[case], journal=j

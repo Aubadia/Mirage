@@ -14,14 +14,16 @@ The milestone uses [Centaur's recorded cases](https://github.com/ncsu-swat/centa
 | `status`, `pilot-report`, `analyze` | Read verified evidence without invoking targets. |
 | `replay` | **Executes an explicit triage case** with saved parameters, on the original worker stack, outside campaign counts. |
 
-Use `python -m mirage COMMAND --help` for options. The installed `mirage` entry point accepts the same arguments. Keep the setup directory, workers and all campaign roots on shared storage outside this checkout. Use a new name for any changed setting. The examples below use Bash and start at the root of this repository.
+Use `python -m mirage COMMAND --help` for options. The installed `mirage` entry point accepts the same arguments. Spell out long option names. Keep the setup directory, workers and all campaign roots on shared storage outside this checkout. Use a new name for any changed setting. The examples below use Bash and start at the root of this repository.
+
+The [campaign matrix](../src/mirage/cluster/campaign.py) runs the unmutated `centaur` baseline, adaptive `mirage`, `mirage-random`, `mirage-greedy`, `mirage-bandit-1`, `mirage-bandit-2`, `mirage-bandit-full` and `mirage-wo-coverage`. Only [analysis](../src/mirage/analysis.py) computes `mirage-wo-co` and `mirage-wo-ro` from the `mirage` history. Names of historical performance measurements never select code.
 
 ## Review locally before using the cluster
 
-The tests use synthetic inputs, fixture bindings for Centaur and simulated Slurm resources. They do not submit jobs or read the recorded corpus. In the [development environment](../CONTRIBUTING.md), use the following checks.
+The tests use synthetic inputs, fixture bindings for Centaur and simulated Slurm resources. They do not submit jobs or read the recorded corpus. In the [development environment](../CONTRIBUTING.md), run these checks locally. On Slurm submit them with [the batch template](../AGENTS.md#local-and-slurm-execution).
 
 ```bash
-uv sync --locked --dev --no-editable
+uv sync --locked --dev --no-editable --reinstall-package mirage
 uv run --no-sync mirage --help
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
@@ -31,7 +33,7 @@ bash -n scripts/setup-workers.sh
 bash -n scripts/nano4.sbatch
 ```
 
-Re-sync a non-editable installation after changing source files. The project lock omits NumPy. For the portable corpus tests, add NumPy in a separate test environment. A host without an accelerator skips pinned-memory validation. Check the skip list before interpreting coverage.
+Re-sync a non-editable installation after changing source files. The project and newer worker share the PyTorch and NumPy pins in [pyproject.toml](../pyproject.toml) for portable inputs and strided storage. The older worker keeps Centaur's own requirements. A host without an accelerator skips pinned-memory validation. Check the skip list before interpreting coverage.
 
 | What to review | Local evidence |
 | --- | --- |
@@ -44,35 +46,45 @@ Only a cluster run can establish compatibility with the installed CUDA stacks, S
 
 ## 1. Create the two workers
 
-Use a clean checkout of the pinned Centaur revision. Set `INPUTS` to the directory of trusted recorded-seed files. Obtaining the corpus is a separate step. An API list alone contains no cases.
+Use a clean checkout of the [pinned Centaur revision](../src/mirage/centaur/REVISION). Set `INPUTS` to the directory of trusted recorded-seed files. Obtaining the corpus is a separate step. An API list alone contains no cases.
 
 ```bash
-export BASE=/work/asciibase64/mirage
+export BASE="/work/$USER/mirage"
 export CENTAUR="$BASE/centaur"
 export INPUTS="$BASE/recorded/fuzz_inputs"
 export W="$BASE/workers"
 export SETUP="$BASE/setup"
 export RUNS="$BASE/runs"
-export PYTHONPATH="$PWD/src"
 
-mkdir -p "$BASE"
+mkdir -p "$BASE/logs"
 git clone https://github.com/ncsu-swat/centaur.git "$CENTAUR"
-git -C "$CENTAUR" checkout --detach 2d72c5bc7b095d456c606210f4d2156e40a0799f
-scripts/setup-workers.sh "$CENTAUR" "$W"
+git -C "$CENTAUR" checkout --detach "$(cat src/mirage/centaur/REVISION)"
+sbatch --wait --account=ACD115198 --partition=8gpus --nodes=1 \
+    --cpus-per-task=8 --gpus-per-node=0 --time=04:00:00 \
+    --output="$BASE/logs/setup-%j.log" scripts/setup-workers.sh "$CENTAUR" "$W"
 export MIRAGE_LAUNCHER_PYTHON="$W/2.15.0/bin/python"
 mirage_cli() {
-    "$MIRAGE_LAUNCHER_PYTHON" -m mirage "$@"
+    local gpus=0
+    case "$1" in
+        preflight|replay) gpus=1 ;;
+    esac
+    sbatch --wait --gpus-per-node="$gpus" --output="$BASE/logs/$1-%j.log" \
+        scripts/nano4.sbatch --cli "$@"
 }
 mirage_cli init "$SETUP" --output-root "$RUNS" --apis "$CENTAUR/torch_apis.txt"
 ```
 
-[Worker setup](../scripts/setup-workers.sh) creates fresh Linux x86_64 virtual environments and hashed requirements files. The older worker uses Centaur's Python 3.12 requirements. The newer worker uses Mirage's Python 3.14 and PyTorch 2.15.0 with NumPy, psutil and TensorFlow for the unmodified Centaur imports. Both load this same source tree through `PYTHONPATH`. Installing Mirage's main project into the older environment would conflict with its Python and PyTorch pins.
+[Worker setup](../scripts/setup-workers.sh) creates fresh Linux x86_64 virtual environments and hashed requirements files. It passes the interpreter found by `uv python find` to `uv venv`. If no local interpreter is found it requests a managed interpreter of the same Python version. The older worker uses Centaur's Python 3.12 requirements. The newer worker uses Mirage's Python 3.14 and PyTorch 2.15.0 with NumPy, psutil and TensorFlow for the unmodified Centaur imports. Both load this same source tree through `PYTHONPATH`. Installing Mirage's main project into the older environment would conflict with its Python and PyTorch pins.
+
+Run `mirage_cli` from the submission shell. It submits each auxiliary command as a batch job and waits for completion. Read stdout and errors in `$BASE/logs/<command>-<job-id>.log`. Check the job exit status before continuing. Submit a frozen queue as the sole absolute argument to `scripts/nano4.sbatch`.
+
+The launcher uses the checkout's `.venv/bin/python` only when `MIRAGE_LAUNCHER_PYTHON` is unset. It resolves relative interpreter paths from the submission checkout and rejects an empty or non-executable path. The launcher selects that checkout's `src/` and excludes the current directory from Python's module search. Its internal GPU steps inherit the controller's package location. Submit every step from the same clean source tree.
 
 Use `--resolve-only` with a separate new destination to inspect dependencies first. The default package index must provide a CUDA build compatible with the site's driver. Set `MIRAGE_BACKEND_27` and `MIRAGE_BACKEND_215` to the appropriate uv PyTorch backend names if the site uses different wheel feeds. Keep the lock files and record the modules and wheel sources used. The setup script puts a copy of each hashed lock in its worker environment. The gate records the lock digest, installed package versions and local CUDA build suffixes. Both stacks use `CUBLAS_WORKSPACE_CONFIG=:4096:8` from process startup for Centaur's deterministic matrix operations.
 
 ## 2. Review the inputs and settings
 
-Without `--apis`, `init` uses only `torch.matmul` as an example. Supply the complete included API list for the study. The CLI removes the [seven global-setting APIs](../specs/parallel_execution.md#fr-2--manifest-and-placement). Duplicate names and missing corpus files are errors. Keep unsupported APIs visible in the release where the operation is unavailable.
+Without `--apis`, `init` uses only `torch.matmul` as an example. Without `--output-root`, it writes the absolute path to `$SETUP/runs` in the template. Supply the complete included API list for the study. Preparation and the default campaign exclude the [seven global-setting APIs](../specs/parallel_execution.md#fr-2--manifest-and-placement). Duplicate names and missing corpus files are errors. Keep unsupported APIs visible in the release where the operation is unavailable.
 
 | Editable setting | Default and interpretation |
 | --- | --- |
@@ -85,34 +97,36 @@ Without `--apis`, `init` uses only `torch.matmul` as an example. Supply the comp
 | Formal search | Seed 42, length at most 5, 256 paths per primary, 32 reverse branches per path, one CPU thread per worker. An empty tensor issues no paths. |
 | Pilot | Sampling seed 0, up to 20 source rows per sampled API, initially 16 GiB per worker. Provisional heartbeat interval 5 s, heartbeat timeout 60 s, phase timeouts 600 s. |
 
-Adjust the [policy](../src/mirage/mutation/policy.py) before the first pilot. A policy change requires a new pilot and campaign. The setup files remain editable. Each frozen campaign has its own copies, checksums and selected IDs.
+Adjust the [policy](../src/mirage/mutation/policy.py) before the first pilot. A policy change requires a new pilot and campaign. The setup files remain editable. Only editable settings can inherit defaults. Each frozen campaign has its own complete resolved policy, checksums and selected IDs. The reader verifies the schema, file references, stage, settings, policy and ordered source indices and IDs. Queue validation checks complete matrix membership, node indices, weights and positions before dispatch. Historical records remain inspectable with a compatible reader. Dispatch verifies the current Mirage sources against preflight before claiming work. A changed implementation requires new preflights and pilot evidence.
+
+`pilot` defaults to the one-node stage. It fixes the stage allocation, applies measured settings from `--evidence`, then applies explicit command options subject to validation. A sweep establishes the worker count and timeouts. The one-node report also supplies GPUs per node. `manifest` preserves the input configuration's pilot flag and cap unless `--formal` is supplied. Use `--formal` with accepted evidence to restore every input and validate the formal settings.
 
 ## 3. Freeze the corpus and check compatibility
 
 Use trusted files named `<api>_torch_inputs.pkl` from the pinned Centaur generator. Alternatively supply `<api>.jsonl` with `abstract`, `seed` and optional `suffix` per line. A JSONL file takes precedence for that API. Preparation preserves source order, signature variant, source seed and logical data. Use an immutable source directory. Frozen campaigns can hard-link the resulting data. Ordinary views and repeated references retain their shared storage. Preparation rejects distinct external storage handles with overlapping byte ranges when it cannot reconstruct the original sharing. Resolve the source representation before freezing those rows.
 
+The CLI uses `prepare --inputs` or the checkout's `.tmp/fuzz_inputs` directory. For direct [Adapter](../src/mirage/centaur/adapter.py) use without an explicit case stream, `MIRAGE_CORPUS` selects a frozen index. When unset, `MIRAGE_CENTAUR_INPUTS` selects recorded files and otherwise defaults to `.tmp/fuzz_inputs` under `MIRAGE_CENTAUR_ROOT`. An explicitly empty input selector is invalid. Campaign workers always receive the ordered frozen case stream. Workers and replay use the Centaur checkout from the verified environment record.
+
 The default Linux launcher needs `bwrap`, an allocation with enforced GPU access, and permission to create isolated process and network namespaces. Workers receive a clean environment, read-only code, verified metadata, the current API's inputs, a writable item directory and disposable scratch. Replay opens the selected history read-only. Provide `--library-root /path/to/library-tree` for any additional required runtime libraries. Where the site provides its own equivalent isolation, pass `--isolation-prefix /path/to/argv.json` to preparation and both preflights. The file is a JSON array of launcher arguments preceding the Python command. The available placeholders are `{python}`, `{src}`, `{centaur}`, `{work}`, `{output}`, `{apis}`, `{inputs}`, `{campaign}` and `{item}`. Mount the required paths at their original locations. Only scratch and the active worker's item directory need write access. Keep login homes, credentials and unrelated files outside the container.
 
 ```bash
-"$W/2.7.1/bin/python" -m mirage prepare --centaur-root "$CENTAUR" \
+MIRAGE_LAUNCHER_PYTHON="$W/2.7.1/bin/python" mirage_cli prepare --centaur-root "$CENTAUR" \
     --inputs "$INPUTS" --apis "$SETUP/apis.txt" --output "$SETUP/corpus"
 
 # Run the following GPU commands only when ready for compatibility checks.
 for v in 2.7.1 2.15.0; do
-    srun --account=ACD115198 --partition=8gpus --nodes=1 --ntasks=1 \
-        --cpus-per-task=8 --gpus-per-task=1 --time=04:00:00 \
-        "$W/$v/bin/python" -m mirage preflight --centaur-root "$CENTAUR" \
+    MIRAGE_LAUNCHER_PYTHON="$W/$v/bin/python" mirage_cli preflight --centaur-root "$CENTAUR" \
         --apis "$SETUP/apis.txt" --output "$SETUP/environments/$v.json"
 done
 ```
 
-Inspect both environment files. Require a passed gate, the intended CUDA builds, identical Centaur and Mirage code and matched GPU hardware. The gate compares the native Centaur classification with the Adapter, checks input and output evidence, and tests both RO modes. It intentionally discards a live gradient graph after saving the forward pair in a temporary journal. It checks the recovered skip, the remaining sequential observations and a direct replay. Inspect `preflight.operations` for unavailable transformations. Manifest validation compares the pinned Centaur file digests, portable fixture hash and tolerance table across builds. Keep the original environment records for all pilot stages and the formal freeze. The pilot report binds their exact file checksums, including API availability and launcher settings.
+Inspect both environment files. Require a passed gate, the intended CUDA builds, identical Centaur and Mirage code and matched GPU hardware. A pinned pilot requires an explicit Boolean availability result for each included API in both builds. A value of `false` keeps that build's items in the manifest as unsupported. The gate compares the native Centaur classification with the Adapter, checks input and output evidence, and tests both RO modes. It intentionally discards a live gradient graph after saving the forward pair in a temporary journal. It checks the recovered skip, the remaining sequential observations and a direct replay. Inspect `preflight.operations` for unavailable transformations. Manifest validation compares the pinned Centaur file digests, portable fixture hash and tolerance table across builds. Keep the original environment records for all pilot stages and the formal freeze. The pilot report binds their exact file checksums, including API availability and launcher settings.
 
 Address a failed gate and use a fresh output location on the next attempt. An environment file with a failed status records the exception when the isolated process can finish writing it. A launch failure or abrupt termination may leave only the job log. Verify shared locks, sync and atomic renames across compute nodes during the separate recovery check.
 
 ## 4. Measure the pilot
 
-Run these stages in order. Keep `PYTHONPATH`, `MIRAGE_LAUNCHER_PYTHON` and the path variables from step 1 in your submission shell. Submit from the Mirage checkout. Review `status` and the item records for each stage before using its measurements. All names below designate separate histories.
+Run these stages in order. Keep `mirage_cli`, `MIRAGE_LAUNCHER_PYTHON` and the path variables from step 1 in your submission shell. Submit from the Mirage checkout. Review `status` and the item records for each stage before using its measurements. All names below designate separate histories.
 
 The [Slurm template](../scripts/nano4.sbatch) requests account `ACD115198`, partition `8gpus`, one node, eight host CPUs, one GPU and four hours. It sources `$HOME/.bashrc`, prints start and end times and reports elapsed seconds. For G GPUs per node, W slots per GPU and T CPU threads per worker, request at least G × (W × T + 1) CPUs on each node. Each GPU step asks Slurm for one GPU, and each worker verifies that only `cuda:0` is visible. The allocator fractions must fit together with measured non-allocator headroom.
 
@@ -165,7 +179,7 @@ The one-node report evaluates placement with leave-one-API-out fits across both 
 
 ### Separate stop and recovery check
 
-Use the same four-node settings and a new history. Arrange a Slurm time warning while an item is active. The template requests a warning 180 seconds before the limit. Use a short window suitable for your measured item lengths. The 10-minute window below is an example. After the first allocation stops, identify a host with an unfinished item from its `executions.jsonl` worker record. Exclude that host on the next submission to demonstrate cross-node resumption.
+Use the same four-node settings and a new history. Arrange a Slurm time warning while an item is active. The template requests a warning 180 seconds before the limit. Use a short window suitable for your measured item lengths. The 10-minute window below is an example. After the first allocation stops, identify a host with an unfinished item from the `worker` event returned by `FileJournal.events()` (see section 5). Exclude that host on the next submission to demonstrate cross-node resumption.
 
 ```bash
 mirage_cli pilot "$CFG" --stage recovery --name recovery --evidence "$SETUP/model.json"
@@ -205,20 +219,38 @@ Each node launch saves its timing in `submissions/`. When available, `SLURM_JOB_
 
 A valid `DONE` marker certifies a finalized log and summary. Read the status and the assigned node, position, weight and placement policy in `item.json`. Only `completed` denotes a completed supported item. The other terminal statuses are `unsupported`, `poisoned` and `integration_error`. Keep partial results labeled. Investigate checksum or binding errors before continuing. Never delete checkpoints to force a rerun into an existing history.
 
+### Campaign journal storage and recovery
+
+New pilot and formal items use format 3. Each line of the three append-only JSONL logs holds a dictionary reset flag, one flushed DEFLATE fragment in base64 and optional buffer definitions. Each log has an independent compression dictionary. It resets on writer handoff and at bounded block boundaries. An oversized event occupies a block of its own. The reader can recover any committed prefix without a later line. All attempts, including failures and duplicate candidates, remain available for replay and analysis.
+
+Within an item, byte-identical buffers share a SHA-256 reference. A writer may retain one immutable buffer between 1 and 96 MiB. It compares every byte before reusing its digest and releases the buffer on close or recovery. Each primary snapshot encodes a repeated transformation vocabulary once and retains its order, enum types, complete history and strategy checksum. Large buffers live under `replay/` and `outputs/`. For supported non-overlapping strided views with verified zero padding, the writer saves the logical bytes plus the layout needed to reconstruct the original allocation. Unproven layouts or nonzero padding retain the original bytes. Keep the **entire item directory** together.
+
+Format 3 can also compress large buffers with biased high bytes, such as saved float64 upstream gradients. For an eligible 1–32 MiB buffer with a whole number of eight-byte words, the writer can separate byte positions and Huffman-code the last two planes. It uses this encoding only when the complete frame saves over 6.25% of the original bytes. The reader recognizes the versioned frame, bounds its decoded length, restores all eight bytes of every word and verifies the original SHA-256. The operation treats tensor data as bytes, including NaN payloads and signed zeros. Replay still uses the recorded gradient values. Use the matching Mirage revision to read new campaigns. The reader also accepts earlier raw and zlib buffers.
+
+After a worker exits and the supervisor validates its final item, byte-identical external buffers of at least 256 KiB can share a read-only inode within that campaign. The supervisor takes the item lease without waiting and verifies the SHA-256 of each substitute before replacing a file. Busy items stay separate. The optional `.buffers/` directory is a hard-link index. Workers do not use the index, and replay needs only the files inside the item directory. Logs, learned state, claims, checkpoints, summaries and completion markers stay private. If hard links are unavailable, files stay separate. Use one `du` invocation on the campaign root to count physical storage. Summing independent per-item measurements counts shared buffers more than once. Preserve hard links when copying a complete campaign. Unlinking an index entry is safe. Never change permissions and overwrite a buffer in place, since damage to a shared inode affects every linked item.
+
+To check progress, submit `mirage_cli status "$ROOT"` and read its job log. For programmatic access, open [FileJournal](../src/mirage/storage/journal.py) in read-only mode, call `verify_binding(item_id, campaign_sha256)`, iterate over `events()` for metadata and use `load(tuple(event["key"]))` for a complete record. Direct text searches of the JSONL files cannot count events. The reader checks the commit chain, referenced files and committed log offsets. It also supports formats 1 and 2. A resumed item keeps its existing format and requires the matching frozen environment.
+
+| Checkpoint | Purpose |
+| --- | --- |
+| `checkpoints/HEAD` | An atomically renamed manifest at a new writer generation, an oversized manifest or finalization. Format 2 also uses this file on a log switch. Reading this file alone can undercount live progress. |
+| `checkpoints/heads` | Two alternating checksummed pages for intervening commits. The anchor hash ties the pages to their generation and stream. |
+| `checkpoints/history` | A 37-byte entry per commit with its log, length and chain hash. The reader checks each entry against the log record. |
+
+A writer holds the item and publication locks until handoff. It rechecks ownership, syncs new data and publishes the manifest before recording its history entry. On restart the writer can repair an interrupted final history entry from a verified manifest. A missing earlier entry or a rollback of a confirmed commit blocks recovery. Preserve the files for investigation if verification fails.
+
 ## 6. Analyze and reproduce selected observations
 
 ```bash
 mirage_cli analyze "$ROOT" --output "$BASE/initial-report.json"
 ```
 
-Each item keeps immutable payloads in `outputs/` and `replay/` alongside the journal. Read `items[ITEM].cases` in the report to obtain the exact JSON string in `id`. The RQ1 section reports per-API matched CO budgets and defect unions. RQ2 separates CO, forward and backward sources. The two offline configurations have no measured runtime. RQ3 search summaries and each primary's twelve coverage ratios retain their respective denominators. JSON `null` represents an unavailable ratio or measurement. Phase times can overlap. A completed worker measures checkpoint writes through durable publication before it builds its final summary. Earlier interrupted workers contribute only the time recorded before each event's own log sync. Treat checkpoint costs in interrupted histories as lower bounds. The submission clock includes finalization.
+Read `items[ITEM].cases` in the report to obtain the exact JSON string in `id`. The RQ1 section reports per-API matched CO budgets and defect unions. RQ2 separates CO, forward and backward sources. The two offline configurations have no measured runtime. RQ3 search summaries and each primary's twelve coverage ratios retain their respective denominators. JSON `null` represents an unavailable ratio or measurement. Phase times can overlap. A completed worker measures checkpoint writes through durable publication before it builds its final summary. Earlier interrupted workers contribute only the time recorded before each event's own log sync. Treat checkpoint costs in interrupted histories as lower bounds. The submission clock includes finalization.
 
 ```bash
 ITEM=2.15.0/mirage/torch.matmul
 : "${CASE_ID:?Use the full id string of the selected recorded case}"
-srun --account=ACD115198 --partition=8gpus --nodes=1 --ntasks=1 \
-    --cpus-per-task=8 --gpus-per-task=1 --time=04:00:00 \
-    "$MIRAGE_LAUNCHER_PYTHON" -m mirage replay "$ROOT" --item "$ITEM" \
+mirage_cli replay "$ROOT" --item "$ITEM" \
     --case-id "$CASE_ID" --output "$BASE/triage-01.json"
 ```
 
