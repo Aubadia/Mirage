@@ -16,6 +16,7 @@ from mirage.contracts import TransformationType as T
 from mirage.mutation.groups import Inapplicable, ResourceLimit
 from mirage.mutation.policy import policy
 from mirage.mutation.state import exact_equal
+from mirage.storage.strided import disjoint_cells
 
 Shape = tuple[int, ...]
 _RESHAPES = {T.VIEW, T.VIEW_AS, T.RESHAPE, T.RESHAPE_AS, T.RAVEL}
@@ -197,13 +198,43 @@ def _choices(kind: T, y: torch.Tensor) -> Iterator[dict[str, Any]]:
         yield {}
 
 
+def _scatter_values(y: torch.Tensor) -> torch.Tensor:
+    """Resolve lazy bits in the row-major order used for first assignment."""
+    if not (y.is_neg() or y.is_conj()):
+        return y
+    # A strided copy resolving a lazy negative element by element can
+    # change the sign of a complex zero. Flatten before resolving, exactly
+    # as in the indexed gather. Verify any copy made by the reshape too.
+    values = y.reshape(-1).resolve_conj().resolve_neg().reshape(y.shape)
+    if not y.is_contiguous() and not exact_equal(values, y):
+        raise Inapplicable("conflicting logical values at a shared position")
+    return values
+
+
 def _scatter(
     y: torch.Tensor, shape: Shape, size: Shape, stride: Shape, offset: int = 0
 ) -> torch.Tensor:
     """Fill a private buffer through unique physical indices, then check collisions."""
     _check_size(math.prod(shape))
     _check_size(y.numel())
+    y = _scatter_values(y)
     base = y.new_zeros(shape)
+    view = base.as_strided(size, stride, offset)
+    # A broadcast axis repeats the slice at index zero. Write that first
+    # occurrence only, then verify all other occurrences, including zero signs.
+    unique = tuple(
+        min(n, 1) if step == 0 else n for n, step in zip(size, stride, strict=True)
+    )
+    if tuple(y.shape) == size and (not y.numel() or disjoint_cells(unique, stride)):
+        if unique == size:
+            view.copy_(y)
+        else:
+            first = tuple(slice(n) for n in unique)
+            view[first].copy_(y[first])
+            if not exact_equal(view, y):
+                raise Inapplicable("conflicting logical values at a shared position")
+        return base
+    # General collision patterns retain the stable first-assignment rule.
     indices = (
         torch.arange(base.numel(), device=y.device)
         .as_strided(size, stride, offset)
@@ -214,7 +245,7 @@ def _scatter(
     keep = torch.ones_like(ordered, dtype=torch.bool)
     keep[1:] = ordered[1:] != ordered[:-1]
     base.view(-1)[ordered[keep]] = y.reshape(-1)[order[keep]]
-    if not exact_equal(base.as_strided(size, stride, offset), y):
+    if not exact_equal(view, y):
         raise Inapplicable("conflicting logical values at a shared position")
     return base
 
@@ -270,9 +301,33 @@ def _inverse(kind: T, y: torch.Tensor, p: Mapping[str, Any]) -> torch.Tensor:
         return torch.diag_embed(y, p["offset"], p["dim1"], p["dim2"])
     if kind == T.UNFOLD:
         d = p["dimension"]
-        strides = _strides(p["input_shape"])
-        window = (*_replace(strides, d, strides[d] * p["step"]), strides[d])
-        return _scatter(y, p["input_shape"], tuple(y.shape), window)
+        _check_size(y.numel())
+        base = y.new_zeros(p["input_shape"])
+        step, width = p["step"], p["size"]
+        if (
+            not -base.ndim <= d < base.ndim
+            or step <= 0
+            or not 0 <= width <= base.size(d)
+        ):
+            raise Inapplicable("invalid unfold dimension, size or step")
+        d %= base.ndim
+        y = _scatter_values(y)
+        windows = base.unfold(d, width, step)
+        if windows.shape != y.shape:
+            raise Inapplicable("inconsistent unfold shape")
+        if step >= width or y.size(d) <= 1:
+            windows.copy_(y)
+        else:
+            # For overlapping windows only the last step cells of a new
+            # window have no earlier assignment. Both writes are disjoint.
+            windows.select(d, 0).copy_(y.select(d, 0))
+            count = y.size(d) - 1
+            windows.narrow(d, 1, count)[..., -step:].copy_(
+                y.narrow(d, 1, count)[..., -step:]
+            )
+            if not exact_equal(windows, y):
+                raise Inapplicable("conflicting logical values at a shared position")
+        return base
     if kind in _REPEAT:
         d = p["dim"]
         if kind == T.REPEAT_INTERLEAVE:
@@ -306,6 +361,29 @@ def _inverse(kind: T, y: torch.Tensor, p: Mapping[str, Any]) -> torch.Tensor:
     raise Inapplicable(f"no inverse for {kind}")
 
 
+def _pin_memory(x: torch.Tensor) -> torch.Tensor:
+    """Zero unused cells of a fresh pinned allocation for deterministic replay."""
+    pinned = x.pin_memory()
+    if pinned is x:
+        return pinned
+    storage = pinned.untyped_storage()
+    if storage._cdata == x.untyped_storage()._cdata:
+        return pinned
+    width = pinned.element_size()
+    cells = storage.nbytes() // width
+    if cells == pinned.numel() and disjoint_cells(tuple(pinned.shape), pinned.stride()):
+        return pinned
+    # pin_memory preserves strides but only copies logical elements. A
+    # subsequent AS_STRIDED can use an absolute offset into their gaps.
+    used = torch.zeros(cells, dtype=torch.bool, device=pinned.device)
+    used.as_strided(pinned.shape, pinned.stride(), pinned.storage_offset()).fill_(True)
+    raw = torch.empty(0, dtype=torch.uint8, device=pinned.device).set_(
+        storage, 0, (cells, width), (width, 1)
+    )
+    raw.masked_fill_(~used[:, None], 0)
+    return pinned
+
+
 def _apply(kind: T, x: torch.Tensor, p: Mapping[str, Any]) -> torch.Tensor:
     if kind == T.CLONE:
         return torch.clone(x, memory_format=getattr(torch, p["memory_format"]))
@@ -337,7 +415,12 @@ def _apply(kind: T, x: torch.Tensor, p: Mapping[str, Any]) -> torch.Tensor:
     if kind == T.AS_STRIDED:
         return torch.as_strided(x, p["size"], p["stride"], p["storage_offset"])
     if kind == T.NARROW:
-        return torch.narrow(x, p["dim"], p["start"], p["length"])
+        dim, start, length = p["dim"], p["start"], p["length"]
+        size = x.size(dim)
+        offset = start + size if start < 0 else start
+        if offset < 0 or length < 0 or offset + length > size:
+            raise Inapplicable("narrow interval outside input dimension")
+        return torch.narrow(x, dim, start, length)
     if kind == T.SELECT:
         return torch.select(x, p["dim"], p["index"])
     if kind == T.DIAGONAL:
@@ -353,7 +436,7 @@ def _apply(kind: T, x: torch.Tensor, p: Mapping[str, Any]) -> torch.Tensor:
     if kind == T.ROLL:
         return torch.roll(x, p["shifts"], p["dims"])
     if kind == T.PIN_MEMORY:
-        return x.pin_memory()
+        return _pin_memory(x)
     return getattr(torch, kind.value)(x)
 
 

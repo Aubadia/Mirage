@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 from mirage.cluster.campaign import CampaignConfig, Item, item_binding, read_campaign
@@ -136,7 +137,8 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
     import torch
 
     from mirage.analysis import summarize
-    from mirage.centaur.adapter import CentaurAdapter
+    from mirage.centaur.adapter import CentaurAdapter, using_centaur
+    from mirage.centaur.execution import centaur
     from mirage.cluster.environment import verify_environment
     from mirage.mutation.engine import Engine
     from mirage.mutation.policy import SearchPolicy, using_policy
@@ -198,7 +200,7 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
 
     with (
         using_policy(policy),
-        FileJournal(directory, attempt, notify=progress) as journal,
+        FileJournal(directory, attempt, notify=progress, streaming=True) as journal,
     ):
         prior_checkpoint = sum(
             e.get("checkpoint_seconds", 0.0) for e in journal.events()
@@ -242,18 +244,22 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
                 nonlocal prefix
                 prefix = seconds
 
-            for _ in adapter.run(
-                item.api,
-                mutation=search,
-                co=True,
-                ro=search,
-                cases=_stream(
-                    config.corpus_index, item.api, indices, signals.start, save_prefix
-                ),
-                journal=journal,
-            ):
-                if signals.stop.is_set():
-                    return 75
+            # Resolve the verified checkout once per nonempty item. The binding
+            # stays local to this run, including all CO and RO calls.
+            cases = _stream(
+                config.corpus_index, item.api, indices, signals.start, save_prefix
+            )
+            with using_centaur(centaur()) if indices else nullcontext():
+                for _ in adapter.run(
+                    item.api,
+                    mutation=search,
+                    co=True,
+                    ro=search,
+                    cases=cases,
+                    journal=journal,
+                ):
+                    if signals.stop.is_set():
+                        return 75
             if adapter.strategy_error:
                 status = "integration_error"
         if config.pilot:
@@ -303,7 +309,7 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
                     "maximum": max(durations, default=None),
                     "mean": sum(durations) / len(durations) if durations else None,
                 },
-                "phase_gaps": signals.monitor.peaks,
+                "phase_gaps": dict(signals.monitor.peaks),
                 "heartbeat_gap": signals.monitor.heartbeat_gap,
                 "counts": totals["counts"],
                 "times": {

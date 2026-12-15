@@ -904,3 +904,50 @@ def test_failed_start_preserves_item_assignment(cluster, monkeypatch):
     assert summary["environment"] == "fake-2.7.1"
     meta = json.loads((cluster.root / "campaign.json").read_bytes())
     assert summary["corpus"] == meta["corpus"] and summary["policy"] == meta["policy"]
+
+
+@pytest.mark.parametrize("memory", [None, "184320", "184323"])
+def test_step_share(cluster, tmp_path, monkeypatch, memory):
+    """Parallel FR-4. Each step claims one GPU and fits its share of node memory."""
+    monkeypatch.setenv("SLURM_GPUS_PER_NODE", "4")
+    monkeypatch.delenv("SLURM_MEM_PER_NODE", raising=False)
+    if memory is not None:
+        monkeypatch.setenv("SLURM_MEM_PER_NODE", memory)
+    cfg = replace(cluster, gpus_per_node=4, workers_per_gpu=8)
+    argv = srun_command(cfg, tmp_path, 0)
+    assert {"--gpus-per-node=1", "--gpus-per-task=1", "--cpus-per-task=9"} <= set(argv)
+    if memory is None:
+        assert not any(arg.startswith("--mem=") for arg in argv)
+    else:
+        assert "--mem=46080M" in argv
+
+
+def test_step_share_launch_node(cluster, monkeypatch):
+    """Parallel FR-4 E2E. A four-GPU allocation admits four simultaneous steps."""
+    root = freeze_campaign(replace(cluster, name="four-gpus", gpus_per_node=4))
+    monkeypatch.setenv("SLURM_JOB_ID", "fixture")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "0")
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "40")
+    monkeypatch.setenv("SLURM_GPUS_ON_NODE", "4")
+    monkeypatch.setenv("SLURM_GPUS_PER_NODE", "4")
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "184320")
+    monkeypatch.setattr(scheduler, "_signals", lambda: None)
+    calls = []
+
+    class Step:
+        def __init__(self, argv, **kwargs):
+            calls.append(argv)
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(scheduler.subprocess, "Popen", Step)
+    scheduler.launch_node(root)
+    assert [command[-1] for command in calls] == ["0", "1", "2", "3"]
+    for command in calls:
+        assert {"--exclusive", "--exact", "--gpus-per-node=1", "--mem=46080M"} <= set(
+            command
+        )

@@ -11,8 +11,8 @@ from typing import Any, cast
 
 import torch
 
+from mirage.centaur import CENTAUR_REVISION
 from mirage.centaur.execution import (
-    CENTAUR_REVISION,
     Capture,
     Case,
     CaseLog,
@@ -48,7 +48,7 @@ from mirage.mutation.groups import Inapplicable
 from mirage.mutation.policy import policy, validate_config
 from mirage.oracle.comparison import compare_case
 from mirage.storage.events import bind_search
-from mirage.storage.wire import pack, sha, unpack
+from mirage.storage.wire import copy_inputs, pack, sha
 
 __all__ = ["CentaurAdapter", "CentaurBindings", "using_centaur"]
 
@@ -115,7 +115,7 @@ def _co(log: CaseLog, *, entry: Mapping[str, Any] | None = None) -> TestResult:
             oracle.run = hooked_run
             # Centaur's evaluation main passes 1e-2 explicitly to oracle_diff.
             result = oracle.oracle_diff(
-                base.api, unpack(pack(base.input_dict)), atol=1e-2, lib="torch"
+                base.api, copy_inputs(base.input_dict), atol=1e-2, lib="torch"
             )
             if not observations:
                 raise IntegrationError("no Centaur branch reached the worker binding")
@@ -229,7 +229,10 @@ class CentaurAdapter:
         """Consume a frozen index or unmodified recorded-seed Centaur inputs."""
         from mirage.centaur.corpus import frozen_cases, source_cases
 
-        if index := os.getenv("MIRAGE_CORPUS"):
+        index = os.getenv("MIRAGE_CORPUS")
+        if index is not None:
+            if not index.strip():
+                raise ValueError("MIRAGE_CORPUS requires a frozen index path")
             yield from frozen_cases(Path(index), api)
         else:
             yield from (case for case, _ in source_cases(api))

@@ -143,3 +143,76 @@ def test_storage_aware_repeated_references_are_still_valid():
     assert all(t.untyped_storage() is saved[0].untyped_storage() for t in saved)
     saved[0][1] = 300
     assert saved[1][0] == 300
+
+
+def test_portable_partial_typed_storage():
+    """Parallel FR-3. A typed view need not cover the final byte of its allocation."""
+    raw = torch.arange(9, dtype=torch.uint8)
+    view = raw[:8].view(torch.float32)[1:]
+    restored, alias, again = unpack(pack((view, raw, view)))
+    assert restored is again and restored.dtype == view.dtype
+    assert restored.storage_offset() == 1 and restored.stride() == view.stride()
+    assert restored.untyped_storage() is alias.untyped_storage()
+    assert restored.untyped_storage().nbytes() == 9
+    assert torch.equal(alias, raw) and torch.equal(restored, view)
+
+
+def test_freeze_partial_typed_storage(tmp_path):
+    """Parallel FR-3 E2E. Frozen concrete input loads with exact bytes and shape."""
+    pytest.importorskip("numpy")
+    api = "torch.neg"
+    (tmp_path / f"{api}.jsonl").write_text('{"abstract": [], "seed": 1}\n')
+    raw = torch.arange(9, dtype=torch.uint8)
+    x = raw[:8].view(torch.float32)
+    bindings = CentaurBindings(
+        None,
+        SimpleNamespace(get_signature=lambda *args, **kwargs: {}),
+        SimpleNamespace(concretize_input=lambda *args: {"input": x}),
+    )
+    with using_centaur(bindings):
+        index = freeze_corpus([api], tmp_path, tmp_path / "frozen")
+    (case,) = frozen_cases(index, api)
+    assert case.api == api and pack(case.input_dict) == pack({"input": x})
+
+
+def test_recorded_dtype_bool_roundtrip():
+    """Parallel FR-3. Centaur dtype metadata distinguishes bool from a truth value."""
+    np = pytest.importorskip("numpy")
+    values = unpack(pack([bool, False, np.bool_, np.dtype(bool)]))
+    assert values[0] is bool and values[1] is False
+    assert values[2] is np.bool_ and values[3] == np.dtype(bool)
+
+
+def test_recorded_dtype_rejects_unrelated_types():
+    """Parallel FR-3. Portable metadata does not admit arbitrary class objects."""
+    with pytest.raises(TypeError):
+        pack(dict)
+
+
+def test_recorded_dtype_freeze_and_replay(tmp_path):
+    """Parallel FR-3 E2E. Freeze the recorded linspace dtype, seed and signature."""
+    np = pytest.importorskip("numpy")
+    api = "torch.linspace"
+    (tmp_path / f"{api}_torch_inputs.pkl").touch()
+    abstract = {"dtype": [[bool], [12], [bool, bool]]}
+    bindings = CentaurBindings(
+        SimpleNamespace(read_pkl=lambda path: [(api, abstract, 43, 0)]),
+        SimpleNamespace(get_signature=lambda *a, **kw: {"dtype": "dtype"}),
+        SimpleNamespace(
+            concretize_input=lambda row, sig, rng: {
+                "dtype": np.dtype(row["dtype"][0][0])
+            }
+        ),
+    )
+    with using_centaur(bindings):
+        index = freeze_corpus([api], tmp_path, tmp_path / "frozen")
+    row = json.loads(index.read_bytes())["apis"][api][0]
+    assert row["seed"] == 43 and row["suffix"] == 0
+    (case,) = frozen_cases(index, api)
+    assert case.corpus_id == row["id"] and case.input_dict["dtype"] == np.dtype(bool)
+    artifact = index.parent / row["file"]
+    _, source = unpack(artifact.read_bytes())
+    assert source["abstract"] == abstract and source["signature"] == {"dtype": "dtype"}
+    artifact.write_bytes(artifact.read_bytes() + b" ")
+    with pytest.raises(OSError, match="corrupt case"):
+        list(frozen_cases(index, api))

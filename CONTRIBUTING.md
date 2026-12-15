@@ -1,5 +1,13 @@
 # Contributing to Mirage
 
+## Record decisions and verify the execution paths
+
+Follow the [task decision and completion rules](AGENTS.md#task-decisions-and-completion). Start `docs/decisions/[TaskName]_decision.md` for each implementation or modification. Separate requirements from inherited decisions and new assumptions. Keep the rationale, affected workflows, consequences, unresolved questions and actual verification results current. The [repository audit](docs/decisions/repository_audit_decision.md) is an example.
+
+Improve the existing implementation in place. Update callers, scripts, tests and documentation together. Retain the [specified baseline and controls](specs/parallel_execution.md#configurations). Keep experiment data outside the checkout. Before completion, check that the installed CLI, module and [Slurm runner](scripts/nano4.sbatch) select the intended code and reject invalid selections.
+
+The commands below are for local development or a batch job. On a Slurm system use the [batch template](AGENTS.md#local-and-slurm-execution) for compute-intensive work, including CPU-only tests. Use focused tests during iteration and run the full suite before reporting completion.
+
 ## Sync the development environment
 
 Install uv, then run these commands from the repository root. The Python version comes from [`.python-version`](.python-version). Development tools are declared in the `dev` group in [`pyproject.toml`](pyproject.toml).
@@ -11,7 +19,7 @@ uv sync --locked --dev
 
 This installs Mirage in editable mode for local development. Re-run the sync after changing branches or pulling dependency updates. `--locked` checks that [`uv.lock`](uv.lock) agrees with the manifest and uses the locked versions. For an approved dependency change, update the manifest and lockfile together. Use `uv lock --check` to check their consistency.
 
-CI installs a non-editable copy of Mirage. To reproduce that environment locally, use `uv sync --locked --dev --no-editable` and re-sync after source changes. Run `uv sync --locked --dev` to return to editable development. [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
+CI installs a non-editable copy of Mirage. Use `uv sync --locked --dev --no-editable --reinstall-package mirage` to reproduce that environment and repeat the command after source changes. The build cache tracks Python sources and the Centaur revision. Explicit reinstallation also handles deleted files and restored timestamps. Run `uv sync --locked --dev` to return to editable development. [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 
 ## Continuous integration
 
@@ -51,7 +59,7 @@ Run `uv run --no-sync pyrefly check` from the repository root. Pyrefly loads the
 
 ## Write and run tests
 
-Follow the spec-first [testing workflow](AGENTS.md#testing). Write unit and end-to-end tests from the approved `requirement.md` before implementation. Partition inputs into relevant equivalence classes, select representative values, and cover edge cases. Have a human review the baseline before implementing.
+Follow the spec-first [testing workflow](AGENTS.md#testing). Write unit and end-to-end tests from the approved [component specifications](specs/) before implementation. Partition inputs into relevant equivalence classes, select representative values, and cover edge cases. Have a human review the baseline before implementing.
 
 | Tool | Use |
 | --- | --- |

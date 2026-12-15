@@ -181,24 +181,28 @@ def evaluate_placement(
     residuals = {}
     outliers = {}
     errors = []
+    sampled_apis: set[str] = set()
     for item, data in samples.items():
         group, api = item.rsplit("/", 1)
-        if (
-            group not in groups
-            or api not in profiles
-            or not data.get("completed")
-            or data.get("seconds") is None
-        ):
-            errors.append(f"incomplete or unknown sample {item}")
+        if group not in groups or api not in profiles:
+            errors.append(f"unknown sample {item}")
+            continue
+        sampled_apis.add(api)
+        if not data.get("completed") or data.get("seconds") is None:
+            errors.append(f"incomplete sample {item}")
             continue
         by_group[group][api] = data
         actual[item] = data["seconds"]
         b1[item] = weights_count(
             group.endswith("/centaur"), data["n"], data["m"], path_budget
         )
-    apis = set().union(*(set(v) for v in by_group.values()))
     for group in groups:
         observations = by_group[group]
+        if not sampled_apis or observations.keys() != sampled_apis:
+            calibration[group] = None
+            errors.append(f"incomplete matrix for {group}")
+            continue
+
         baseline = group.endswith("/centaur")
         denominator = sum(b1[f"{group}/{api}"] for api in observations)
         calibration[group] = (
@@ -206,10 +210,6 @@ def evaluate_placement(
             if denominator
             else None
         )
-        if not apis or observations.keys() != apis:
-            calibration[group] = None
-            errors.append(f"incomplete matrix for {group}")
-            continue
 
         def train(
             omit: str | None,

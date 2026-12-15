@@ -7,6 +7,7 @@
 #SBATCH --time=4:00:00
 #SBATCH --signal=B:USR1@180
 
+mirage_python=${MIRAGE_LAUNCHER_PYTHON-.venv/bin/python}
 source "$HOME/.bashrc"
 set -eo pipefail
 echo "========================================"
@@ -23,11 +24,38 @@ finish() {
 }
 trap finish EXIT
 
-# Submit from the Mirage checkout. Launch only a previously frozen queue.
+# Submit from the selected checkout. Never pick up a module from the job cwd.
 cd "${SLURM_SUBMIT_DIR:?Submit this job from the Mirage repository}"
 export PYTHONPATH="$PWD/src"
-ROOT=${1:?Pass the absolute frozen campaign directory}
-PYTHON=${MIRAGE_LAUNCHER_PYTHON:-"$PWD/.venv/bin/python"}
+export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
+if [[ "$mirage_python" != /* ]]; then
+    mirage_python="$PWD/$mirage_python"
+fi
+if [[ ! -f "$mirage_python" || ! -x "$mirage_python" ||
+      ! -f "$PWD/src/mirage/__init__.py" ||
+      ! -f "$PWD/src/mirage/__main__.py" || ! -f "$PWD/src/mirage/cli.py" ||
+      ! -f "$PWD/src/mirage/centaur/REVISION" ]]; then
+    echo "Expected the Mirage checkout and an executable launcher Python" >&2
+    exit 2
+fi
+if [[ ${1-} == --cli ]]; then
+    shift
+    case ${1-} in
+        init|prepare|preflight|pilot|manifest|pilot-report|status|analyze|replay)
+            "$mirage_python" -P -m mirage "$@"
+            exit 0
+            ;;
+        *)
+            echo "Expected a public preparation, reporting or replay command" >&2
+            exit 2
+            ;;
+    esac
+fi
+if [[ $# != 1 || $1 != /* ]]; then
+    echo "Pass one absolute frozen campaign directory or --cli COMMAND [ARGS...]" >&2
+    exit 2
+fi
+ROOT=$1
 child=""
 warn_stop() {
     if [[ -n "$child" ]]; then
@@ -35,7 +63,7 @@ warn_stop() {
     fi
 }
 trap warn_stop USR1 TERM
-"$PYTHON" -m mirage resume "$ROOT" &
+"$mirage_python" -P -m mirage resume "$ROOT" &
 child=$!
 # A trapped Slurm warning interrupts wait. Keep the allocation during drain.
 while true; do

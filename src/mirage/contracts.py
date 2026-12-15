@@ -8,7 +8,7 @@ import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, get_args
 
 if TYPE_CHECKING:
     import torch
@@ -374,6 +374,7 @@ class TargetStrategy(Protocol):
 
 
 TorchVersion = Literal["2.7.1", "2.15.0"]
+TORCH_VERSIONS: tuple[TorchVersion, ...] = get_args(TorchVersion)
 
 
 TensorPath = tuple[str | int, ...]

@@ -27,6 +27,45 @@ Run tests on local fixtures or authorized compute resources. Slurm schedules wor
 
 Record a discrepancy as a suspect until reproduction and review establish its cause. Distinguish framework behavior from invalid inputs, unsupported operations, numerical variation, integration errors and resource failures. A worker exit alone cannot establish a framework defect.
 
+### Local and Slurm execution
+
+Before running compute-intensive work, check for Slurm with `command -v sbatch` and the environment variables `SLURM_CLUSTER_NAME` and `SLURM_JOB_ID`. Check for `sbatch` even on login nodes where no job ID is set.
+
+- **On Nano4 or any other Slurm system, submit all compute-intensive work with `sbatch`.** This includes CPU-only workloads, full test suites, GPU tests, corpus preparation, benchmarks, pilots and campaigns. Never run these directly on a login node or launch them with an interactive `srun`. Inside a submitted batch job, run the workload directly or use `srun` for job steps.
+- Lightweight work such as editing files, inspecting Git changes, checking syntax and monitoring jobs can run directly. If Slurm is detected but submission fails or `sbatch` is unavailable, report the blocker and keep heavy work off the login node.
+- On a local machine without Slurm, run tasks directly within the available CPU, memory and GPU limits.
+
+Use [scripts/nano4.sbatch](scripts/nano4.sbatch) with an absolute frozen campaign directory for execution or `--cli COMMAND` for preparation, reporting and replay as described in the [Nano4 runbook](docs/milestone.md). For other workloads, save the following template as a batch script, insert the workload and submit it from the repository root with `sbatch <script>`. These defaults are for Nano4. Adjust resources to the workload and use the site's account and partition on other clusters.
+
+```bash
+#!/bin/bash
+#SBATCH --account=ACD115198
+#SBATCH --partition=8gpus
+#SBATCH --nodes=1
+#SBATCH --cpus-per-task=8
+#SBATCH --gpus-per-node=1
+#SBATCH --time=4:00:00
+
+source "$HOME/.bashrc"
+set -eo pipefail
+echo "========================================"
+echo "Start Time: $(date '+%Y-%m-%d %H:%M:%S')"
+echo "========================================"
+START_TIME=$(date +%s)
+
+finish() {
+    END_TIME=$(date +%s)
+    echo "========================================"
+    echo "End Time: $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Total Cost: $((END_TIME - START_TIME)) s"
+    echo "========================================"
+}
+trap finish EXIT
+
+cd "${SLURM_SUBMIT_DIR:?Submit from the Mirage repository root}"
+# Insert the workload here.
+```
+
 ### Component responsibilities
 
 | Component | Responsibility |
@@ -49,6 +88,34 @@ The headings **Requirements** and **Design** are optional. When either heading a
 - **Design** describes the technical approach and execution flow. Link design decisions to the applicable requirement IDs. Include data structures, algorithms, internal interfaces, and dependencies where they clarify the implementation.
 - **Humans author and approve specifications.** Agents may review human-authored drafts and flag gaps or inconsistencies.
 - **Before each implementation task**, verify that every affected component has a file at `specs/<component_name>.md`, that it has passed human review, and that it matches the approved specification in Notion. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
+
+## Task decisions and completion
+
+For **every user-requested implementation or modification**, create and maintain `docs/decisions/[TaskName]_decision.md`. Replace `[TaskName]` with a descriptive task name. Start the log when work begins and update it as evidence, scope, and implementation change.
+
+- Separate explicit user requirements, inherited decisions (cite their source), and newly introduced assumptions or independent decisions.
+- Document all material assumptions, independent decisions, design changes, and deviations from the original requirements. For each decision explain the rationale, consequences, and affected components or workflows. Record what superseded a decision if it changed.
+- Keep the log synchronized with the final implementation, including actual entry points and verification results. Report unresolved assumptions and decisions requiring user confirmation to the user.
+
+### One canonical implementation
+
+When optimizing, improving, or refactoring, modify the current implementation by default. Avoid permanent parallel copies such as `v1`, `v2`, and `v3`. Temporary implementations are permitted for development, experimentation, and evaluation.
+
+- Once a final implementation is selected, consolidate it into one canonical implementation. Remove obsolete implementations, redundant configurations, temporary entry points, and stale references. Preserve historical implementations through Git history.
+- Update every affected caller, experiment runner, script, configuration, test, and document. Check actual imports, command resolution, defaults, and overrides. A missing or invalid selection must never silently run an obsolete implementation.
+- Keep explicitly required experimental baselines and ablations. Label their purpose and selection clearly and distinguish them from the canonical implementation.
+- If existing decisions and experimental evidence do not determine the intended implementation, ask the user before selecting or removing one.
+
+### Completion checks
+
+Before declaring the task complete, verify all four items and record concrete evidence in the decision log and completion report.
+
+1. Check functional correctness with relevant unit and end-to-end tests.
+2. Match the final behavior against the original user requirements and disclose any deviations.
+3. Trace and exercise affected downstream workflows and execution entry points, including default, explicit, and invalid selections where applicable.
+4. Compare the decision and assumption log with the final diff, configuration, and observed behavior. Resolve discrepancies and identify any pending confirmations.
+
+Give commands, observed outcomes, and relevant paths or job IDs. Identify skipped or unavailable checks and their impact. Plans, prior reasoning, and expected behavior alone do not establish completion.
 
 ## Development Workflow
 

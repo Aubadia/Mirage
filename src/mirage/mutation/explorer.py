@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import math
 import random
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Literal
 
 from mirage.contracts import (
@@ -25,6 +28,7 @@ from mirage.contracts import (
     TargetProposal,
     TargetStrategy,
     ValidatedCandidate,
+    canonical,
     representation_class,
     seed_for,
 )
@@ -76,11 +80,63 @@ def _rng(
     )
 
 
+@lru_cache(maxsize=8192)
+def _coordinate_bytes(purpose: str, coordinates: tuple[object, ...]) -> bytes:
+    # Bandit coordinates are lengths, transformation enums and their tuples.
+    # Only the canonical JSON tail is shared. No seed or random state is cached.
+    return canonical((purpose, coordinates))[1:].encode()
+
+
+def _round_rng(ctx: TargetContext, seed: int) -> Callable[..., random.Random]:
+    """Factor the identical pre-issue fields out of one round of D1 streams."""
+    header = canonical((seed, ctx.seed, ctx.tracker.report().paths_attempted))
+    prefix = hashlib.sha256((header[:-1] + ",").encode())
+
+    def stream(purpose: str, *coordinates: object) -> random.Random:
+        state = prefix.copy()
+        state.update(_coordinate_bytes(purpose, coordinates))
+        return random.Random(int.from_bytes(state.digest(), "big"))
+
+    return stream
+
+
 @dataclass(frozen=True)
 class _View:
     """Expose only queries. A strategy never receives the writable tracker."""
 
     __tracker: CoverageTracker
+    __removed: dict[tuple[Path, int, Path], list[int]] = field(
+        default_factory=dict, init=False, compare=False, repr=False
+    )
+
+    def _full_rank(
+        self, types: Path, length: int, suffix: Path, rank: int, removed: int
+    ) -> int:
+        """Lift an unseen rank into enum order by skipping saved path positions."""
+        key = (types, length, suffix)
+        holes = self.__removed.get(key)
+        # Committed paths are only added, so an unchanged count implies the
+        # exact same removed positions for this primary and suffix.
+        if holes is None or len(holes) != removed:
+            holes = []
+            n = length - len(suffix)
+            for row in self.report().per_path:
+                if len(row.path) != length or row.path[n:] != suffix:
+                    continue
+                available = [op for op in types if op not in suffix]
+                position = 0
+                for op in reversed(row.path[:n]):
+                    index = available.index(op)
+                    position = position * len(available) + index
+                    available.pop(index)
+                holes.append(position)
+            holes.sort()
+            self.__removed[key] = holes
+        for position in holes:
+            if position > rank:
+                break
+            rank += 1
+        return rank
 
     def is_seen(self, path: Path) -> bool:
         return self.__tracker.is_seen(path)
@@ -106,9 +162,24 @@ class _View:
 
 
 def _unrank(
-    tracker: CoverageView, types: Path, length: int, suffix: Path, rank: int
+    tracker: CoverageView, types: Path, length: int, suffix: Path, rank: int, count: int
 ) -> Path:
+    if isinstance(tracker, _View):
+        total = math.perm(len(types) - len(suffix), length - len(suffix))
+        if count < total:
+            rank = tracker._full_rank(types, length, suffix, rank, total - count)
+            count = total
     while len(suffix) < length:
+        # In an untouched suffix block all children have the same size.
+        # Decode the same rank in enum order without querying each child.
+        remaining = length - len(suffix)
+        if count == math.perm(len(types) - len(suffix), remaining):
+            available = [t for t in types if t not in suffix]
+            for _ in range(remaining):
+                count //= len(available)
+                index, rank = divmod(rank, count)
+                suffix = (available.pop(index), *suffix)
+            return suffix
         for value in types:
             if value in suffix:
                 continue
@@ -129,7 +200,7 @@ def rank_path(tracker: CoverageView, types: Path, maximum: int, rank: int) -> Pa
         for length in range(1, maximum + 1):
             count = tracker.unseen_count(length)
             if rank < count:
-                return _unrank(tracker, tuple(sorted(types)), length, (), rank)
+                return _unrank(tracker, tuple(sorted(types)), length, (), rank, count)
             rank -= count
     raise ValueError("unseen path rank out of bounds")
 
@@ -254,6 +325,7 @@ class BanditStrategy:
         self._roots: dict[Bucket, dict[tuple[int, T], Node]] = {}
 
     def propose(self, ctx: TargetContext) -> TargetProposal | None:
+        stream = _round_rng(ctx, self.seed)
         roots = self._roots.get(_bucket(ctx), {})
         scores: dict[tuple[int, Path], float] = {}
         splits: dict[tuple[int, Path], bool] = {}
@@ -273,8 +345,7 @@ class BanditStrategy:
                         or (isinstance(mode, int) and depth < mode)
                         or (
                             mode == "adaptive"
-                            and _rng(ctx, self.seed, "split", *identity).random()
-                            < node.split
+                            and stream("split", *identity).random() < node.split
                         )
                     )
                 if not splits[identity]:
@@ -284,7 +355,7 @@ class BanditStrategy:
             key = (length, path[-depth:])
             if key not in scores:
                 scores[key] = node.draw(
-                    _rng(ctx, self.seed, "dirichlet", *key),
+                    stream("dirichlet", *key),
                     _bound(ctx.parameter_budget, length),
                     seen,
                 )
@@ -297,15 +368,18 @@ class BanditStrategy:
                 count = ctx.tracker.unseen_count(length, suffix=(last,))
                 if not count:
                     continue
-                rank = _rng(ctx, self.seed, "suffix-rank", length, last).randrange(
-                    count
+                rank = stream("suffix-rank", length, last).randrange(count)
+                sampled = _unrank(
+                    ctx.tracker, ctx.transforms, length, (last,), rank, count
                 )
-                sampled = _unrank(ctx.tracker, ctx.transforms, length, (last,), rank)
+                # At depth one every ordering reaches exactly the same leaf.
+                # Keep permutation order for seeded ties and both gain decisions.
+                shared = score(sampled) if self.suffix_depth == 1 else None
                 for prefix in itertools.permutations(sorted(sampled[:-1])):
                     path = (*prefix, last)
                     if ctx.tracker.is_seen(path):
                         continue
-                    value = score(path)
+                    value = shared if shared is not None else score(path)
                     if value > best:
                         best = value
                         winners.clear()
@@ -313,7 +387,7 @@ class BanditStrategy:
                         winners.append(path)
         if not winners:
             return None
-        _rng(ctx, self.seed, "score-ties").shuffle(winners)
+        stream("score-ties").shuffle(winners)
         seeded = winners[0]
         gain = max(winners, key=_gain(ctx)) if len(winners) > 1 else seeded
         winner = gain if self.coverage_guidance else seeded
@@ -569,7 +643,12 @@ class PathExplorer:
             self._pending is None
             or not isinstance(result, ExecutionResult)
             or result.path != self._pending
+            or type(result.branches_used) is not int
             or result.branches_used > self._ctx.parameter_budget
+            or (
+                result.termination == "budget_exhausted"
+                and result.branches_used != self._ctx.parameter_budget
+            )
             or len(result.candidates)
             > max(0, self._ctx.parameter_budget - len(result.path) + 1)
         ):

@@ -9,11 +9,12 @@ import re
 import shutil
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
+from mirage.centaur import CENTAUR_REVISION
 from mirage.centaur.corpus import artifact, read_apis, validate_api
 from mirage.cluster.placement import (
     lpt,
@@ -22,9 +23,12 @@ from mirage.cluster.placement import (
     strata,
     weights_count,
 )
+from mirage.cluster.provenance import verify_sources
+from mirage.contracts import TORCH_VERSIONS as VERSIONS
 from mirage.contracts import MutationConfig, TorchVersion, canonical, digest, seed_for
 from mirage.mutation.policy import SearchPolicy, positive, validate_config
 from mirage.storage.journal import atomic_json, atomic_write, file_sha, sync_dir
+from mirage.storage.wire import sha
 
 ProgressPhase = Literal[
     "materialization",
@@ -34,15 +38,18 @@ ProgressPhase = Literal[
     "comparison",
     "checkpoint",
 ]
-PHASES: tuple[ProgressPhase, ...] = (
-    "materialization",
-    "mutation",
-    "original_execution",
-    "gradient_execution",
-    "comparison",
-    "checkpoint",
+PHASES: tuple[ProgressPhase, ...] = get_args(ProgressPhase)
+CAMPAIGN_SCHEMA = "mirage-campaign-v1"
+PILOT_STAGES = ("functional", "sweep", "node", "four", "recovery")
+MEASURED_SETTINGS = (
+    "workers_per_gpu",
+    "gpu_memory_gib",
+    "threads_per_worker",
+    "placement",
+    "heartbeat_interval_seconds",
+    "heartbeat_timeout_seconds",
+    "progress_timeout_seconds",
 )
-VERSIONS: tuple[TorchVersion, ...] = ("2.7.1", "2.15.0")
 EXCLUSIONS = tuple(
     "torch." + name
     for name in (
@@ -111,7 +118,10 @@ class CampaignConfig:
         return self.output_root / self.name
 
     def mutation_config(self, name: str) -> MutationConfig:
-        base = CONFIGURATIONS[name] or MutationConfig()
+        base = CONFIGURATIONS[name]
+        if base is None:
+            # D3 gives the baseline the shared limits. Its Engine remains unused.
+            base = MutationConfig()
         result = replace(
             base,
             seed=self.seed,
@@ -263,23 +273,66 @@ def _validate(config: CampaignConfig) -> None:
         config.mutation_config(name)
 
 
-def _read(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_bytes())
+def _read(path: Path, payload: bytes | None = None) -> dict[str, Any]:
+    data = json.loads(path.read_bytes() if payload is None else payload)
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object in {path}")  # noqa: TRY004 - invalid configuration
     return data
 
 
-def _inputs(
-    config: CampaignConfig, *, verify_files: bool = True
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    _validate(config)
-    names = read_apis(config.api_list, config.excluded_apis)
-    if not names:
-        raise ValueError("no included APIs")
-    index = _read(config.corpus_index)
+def measured_settings(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract a complete resource decision or reject incomplete pilot evidence."""
+    keys = MEASURED_SETTINGS
+    # The sweep establishes W on one GPU. The node stage establishes G.
+    if "node" in evidence or "gpus_per_node" in evidence:
+        keys += ("gpus_per_node",)
+    room = evidence.get("headroom_gib")
+    if (
+        not isinstance(room, (int, float))
+        or isinstance(room, bool)
+        or not math.isfinite(room)
+        or room <= 0
+    ):
+        raise ValueError("missing or invalid pilot evidence for memory headroom")
+    for key in keys:
+        if key not in evidence:
+            raise ValueError(f"missing pilot evidence for {key}")
+    return {key: evidence[key] for key in keys}
+
+
+@dataclass(frozen=True)
+class _Inputs:
+    profiles: dict[str, Any]
+    evidence: dict[str, Any]
+    policy: SearchPolicy
+    index: dict[str, Any]
+    environments: dict[TorchVersion, bytes]
+    pilot_record: bytes | None
+
+
+def _selection(
+    config: CampaignConfig, profiles: Mapping[str, Any]
+) -> tuple[dict[str, list[int]], dict[str, list[str]]]:
+    """Bind each API to its ordered source indices and immutable corpus IDs."""
+    selected = {
+        api: select_cases(api, len(rows), config) for api, rows in profiles.items()
+    }
+    return selected, {
+        api: [profiles[api][i]["id"] for i in indices]
+        for api, indices in selected.items()
+    }
+
+
+def _profiles(
+    config: CampaignConfig,
+    names: list[str],
+    index: Mapping[str, Any],
+    *,
+    preparing: bool,
+) -> dict[str, Any]:
+    """Check row metadata everywhere and actual files when preparing the campaign."""
     table = index["apis"]
-    if "identity" in index and index["identity"] != digest(table).hex():
+    if preparing and "identity" in index and index["identity"] != digest(table).hex():
         raise ValueError("corpus index metadata checksum mismatch")
     if not config.pilot and set(names) != set(table).difference(config.excluded_apis):
         raise ValueError("formal API list must cover the included corpus")
@@ -291,7 +344,9 @@ def _inputs(
         ids = set()
         for i, row in enumerate(rows):
             if (
-                row["index"] != i
+                type(row["index"]) is not int
+                or row["index"] != i
+                or not isinstance(row["id"], str)
                 or not row["id"]
                 or row["id"] in ids
                 or type(row["primaries"]) is not int
@@ -299,10 +354,23 @@ def _inputs(
             ):
                 raise ValueError(f"invalid source order or metadata for {api}")
             ids.add(row["id"])
-            if verify_files:
+            if preparing:
                 artifact(config.corpus_index, row)
-    policy = SearchPolicy.from_mapping(_read(config.search_policy))
-    envs = {v: _read(config.environments[v]) for v in VERSIONS}
+    return profiles
+
+
+def _environments(
+    config: CampaignConfig,
+    names: list[str],
+    index: Mapping[str, Any],
+    *,
+    preparing: bool,
+) -> tuple[dict[TorchVersion, bytes], dict[TorchVersion, dict[str, Any]]]:
+    """Match both worker records. Only a new campaign must use this checkout."""
+    # Publish exactly the bytes that passed validation, even if a setup
+    # file changes between manifest planning and copying the frozen inputs.
+    records = {v: config.environments[v].read_bytes() for v in VERSIONS}
+    envs = {v: _read(config.environments[v], records[v]) for v in VERSIONS}
     for v, env in envs.items():
         if (
             env.get("version") != v
@@ -311,12 +379,6 @@ def _inputs(
             or not env.get("python")
         ):
             raise ValueError(f"mismatched environment for {v}")
-        if not config.pilot and env.get("preflight", {}).get("status") != "passed":
-            raise ValueError(f"requires compatible preflight evidence for {v}")
-        if not config.pilot and any(
-            type(env.get("availability", {}).get(api)) is not bool for api in names
-        ):
-            raise ValueError(f"API availability was not verified for {v}")
     for field in (
         "gpu",
         "driver",
@@ -332,53 +394,129 @@ def _inputs(
         left, right = (envs[v].get("preflight", {}).get(field) for v in VERSIONS)
         if left != right:
             raise ValueError(f"mismatched compatibility inputs: {field}")
+    # An externally supplied pair can agree with each other on the wrong pin.
+    pinned = "centaur" in index or any("centaur_revision" in e for e in envs.values())
+    if pinned and (
+        index.get("centaur") != CENTAUR_REVISION
+        or any(e.get("centaur_revision") != CENTAUR_REVISION for e in envs.values())
+    ):
+        raise ValueError("expected the pinned Centaur corpus and workers")
+    if preparing:
+        verify_sources(envs.values())
+    if pinned or not config.pilot:
+        for v, env in envs.items():
+            if env.get("preflight", {}).get("status") != "passed":
+                raise ValueError(f"requires compatible preflight evidence for {v}")
+            if any(
+                type(env.get("availability", {}).get(api)) is not bool for api in names
+            ):
+                raise ValueError(f"API availability was not verified for {v}")
     if len({e["fingerprint"] for e in envs.values()}) != len(VERSIONS):
         raise ValueError("environment fingerprints must differ")
-    evidence = _read(config.pilot_evidence) if config.pilot_evidence else {}
+    return records, envs
+
+
+def _validate_resources(
+    config: CampaignConfig,
+    stage: str | None,
+    evidence: Mapping[str, Any],
+    envs: Mapping[TorchVersion, dict[str, Any]],
+) -> None:
+    """Validate a measured decision at its pilot stage or for formal admission."""
+    measured = measured_settings(evidence)
+    try:
+        _validate(replace(config, **measured))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid measured pilot evidence") from exc
+    if stage in ("four", "recovery") and (
+        not isinstance(evidence.get("node"), dict)
+        or config.gpus_per_node != measured.get("gpus_per_node")
+    ):
+        raise ValueError("requires matching one-node pilot evidence")
+    if stage in ("node", "four", "recovery") and (
+        config.workers_per_gpu != measured["workers_per_gpu"]
+    ):
+        raise ValueError("worker count differs from pilot evidence")
+    if config.pilot:
+        return
+    for key in (
+        *MEASURED_SETTINGS,
+        "gpus_per_node",
+        "seed",
+        "path_budget",
+        "parameter_budget",
+        "paths_per_target",
+        "max_length",
+    ):
+        if key not in evidence or evidence[key] != getattr(config, key):
+            raise ValueError(f"unverified formal resource {key}")
+    room = evidence["headroom_gib"]
+    if any(
+        config.workers_per_gpu * config.gpu_memory_gib + room
+        > env.get("bytes", 0) / 2**30
+        for env in envs.values()
+    ):
+        raise ValueError("invalid measured headroom for formal workers")
+    if evidence.get("accepted") is not True or evidence.get("missing_checks") != []:
+        raise ValueError("pilot has not verified the common execution policy")
+
+
+def _inputs(
+    config: CampaignConfig,
+    *,
+    stage: str | None = None,
+    frozen: Mapping[str, Any] | None = None,
+) -> _Inputs:
+    """Validate the same material for preparation, dispatch and offline inspection.
+
+    A frozen index is already checksummed. Isolated workers can read its common
+    metadata, but can only verify the actual payloads of their own API on load.
+    """
+    _validate(config)
+    _validate_stage(config, stage)
+    names = read_apis(config.api_list, config.excluded_apis)
+    if not names:
+        raise ValueError("no included APIs")
+    index = _read(config.corpus_index)
+    preparing = frozen is None
+    profiles = _profiles(config, names, index, preparing=preparing)
+    raw_policy = _read(config.search_policy)
+    policy = SearchPolicy.from_mapping(raw_policy)
+    if frozen is not None:
+        if set(raw_policy) != {f.name for f in fields(SearchPolicy)}:
+            raise ValueError("incomplete frozen search policy")
+        if policy.fingerprint() != frozen.get("policy"):
+            raise ValueError("frozen search policy mismatch")
+        indices, ids = _selection(config, profiles)
+        if (
+            set(profiles) != set(index["apis"])
+            or frozen.get("selected") != indices
+            or frozen.get("selected_ids") != ids
+            or any(type(i) is not int for ix in frozen["selected"].values() for i in ix)
+        ):
+            raise ValueError("frozen selection differs from the corpus index")
+    records, envs = _environments(config, names, index, preparing=preparing)
+    evidence = {}
+    pilot_record = None
     if config.pilot_evidence:
+        pilot_record = config.pilot_evidence.read_bytes()
+        evidence = _read(config.pilot_evidence, pilot_record)
+        _validate_resources(config, stage, evidence, envs)
+        # Stage indices contain a subset of the population used by the pilot.
+        corpus = (
+            corpus_fingerprint(index["apis"]) if frozen is None else frozen["corpus"]
+        )
         if (
             evidence.get("placement") != config.placement
             or evidence.get("policy") != policy.fingerprint()
             or evidence.get("environments")
             != {v: e["fingerprint"] for v, e in envs.items()}
             or evidence.get("environment_records")
-            != {v: file_sha(p) for v, p in config.environments.items()}
-            or evidence.get("corpus") != corpus_fingerprint(table)
+            != {v: sha(payload) for v, payload in records.items()}
+            or evidence.get("corpus") != corpus
         ):
             raise ValueError("incompatible pilot evidence")
-        if not config.pilot:
-            for key in (
-                "workers_per_gpu",
-                "gpus_per_node",
-                "seed",
-                "path_budget",
-                "parameter_budget",
-                "paths_per_target",
-                "max_length",
-                "gpu_memory_gib",
-                "heartbeat_interval_seconds",
-                "heartbeat_timeout_seconds",
-                "progress_timeout_seconds",
-                "threads_per_worker",
-            ):
-                if key not in evidence or evidence[key] != getattr(config, key):
-                    raise ValueError(f"unverified formal resource {key}")
-            room = evidence.get("headroom_gib")
-            if (
-                not isinstance(room, (int, float))
-                or isinstance(room, bool)
-                or not math.isfinite(room)
-                or room <= 0
-                or any(
-                    config.workers_per_gpu * config.gpu_memory_gib + room
-                    > env.get("bytes", 0) / 2**30
-                    for env in envs.values()
-                )
-            ):
-                raise ValueError("invalid measured headroom for formal workers")
-            if evidence.get("accepted") is not True or evidence.get("missing_checks"):
-                raise ValueError("pilot has not verified the common execution policy")
-    return profiles, evidence
+    return _Inputs(profiles, evidence, policy, index, records, pilot_record)
 
 
 def corpus_fingerprint(table: Mapping[str, Any]) -> str:
@@ -394,12 +532,10 @@ def corpus_fingerprint(table: Mapping[str, Any]) -> str:
 def _weight(
     config: CampaignConfig,
     item: Item,
-    rows: list[dict[str, Any]],
+    n: int,
+    m: int,
     evidence: dict[str, Any],
 ) -> float:
-    selected = select_cases(item.api, len(rows), config)
-    n = len(selected)
-    m = sum(rows[i]["primaries"] for i in selected)
     if config.placement == "B1":
         return weights_count(item.configuration == "centaur", n, m, config.path_budget)
     fit = evidence.get("coefficients", {}).get(
@@ -417,20 +553,28 @@ def _weight(
 
 
 def _assign(
-    config: CampaignConfig, profiles: dict[str, Any], evidence: dict[str, Any]
+    config: CampaignConfig,
+    profiles: dict[str, Any],
+    evidence: dict[str, Any],
+    selected: Mapping[str, list[int]],
 ) -> tuple[list[tuple[str, int]], dict[str, float]]:
     weights = {}
-    for api, rows in profiles.items():
+    for api, indices in selected.items():
+        # Every configuration uses the same sample that will be published.
+        n = len(indices)
+        m = sum(profiles[api][i]["primaries"] for i in indices)
         for version in VERSIONS:
             for strategy in CONFIGURATIONS:
                 item = Item(version, strategy, api)
-                weights[item.item_id()] = _weight(config, item, rows, evidence)
+                weights[item.item_id()] = _weight(config, item, n, m, evidence)
     return lpt(weights, config.nodes), weights
 
 
 def build_manifest(config: CampaignConfig) -> list[tuple[Item, int]]:
     """Validate and assign each item exactly once. No worker processes are started."""
-    rows, _ = _assign(config, *_inputs(config))
+    inputs = _inputs(config)
+    selected, _ = _selection(config, inputs.profiles)
+    rows, _ = _assign(config, inputs.profiles, inputs.evidence, selected)
     return [(Item.parse(identifier), node) for identifier, node in rows]
 
 
@@ -443,13 +587,8 @@ def _link(source: Path, dest: Path) -> None:
             os.fsync(stream.fileno())
 
 
-def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path:
-    """Publish a write-once campaign and selected source IDs. Never submit jobs."""
-    if (
-        stage not in (None, "sweep", "node", "four", "functional", "recovery")
-        or stage
-        and not config.pilot
-    ):
+def _validate_stage(config: CampaignConfig, stage: str | None) -> None:
+    if stage is not None and (stage not in PILOT_STAGES or not config.pilot):
         raise ValueError("invalid pilot stage")
     if stage and (
         config.nodes != (4 if stage in ("four", "recovery") else 1)
@@ -461,38 +600,59 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
         and config.workers_per_gpu not in (1, 2, 4, 8)
     ):
         raise ValueError("allocation incompatible with pilot stage")
-    profiles, evidence = _inputs(config)
+
+
+def _frozen_config(config: CampaignConfig) -> CampaignConfig:
+    root = config.root
+    return replace(
+        config,
+        api_list=root / "apis.txt",
+        search_policy=root / "search_policy.json",
+        environments={v: root / "environments" / f"{v}.json" for v in VERSIONS},
+        corpus_index=root / "corpus/index.json",
+        pilot_evidence=root / "pilot.json" if config.pilot_evidence else None,
+    )
+
+
+def _checksums(frozen: CampaignConfig) -> dict[str, str]:
+    files = [
+        frozen.api_list,
+        frozen.search_policy,
+        *frozen.environments.values(),
+        frozen.corpus_index,
+        frozen.root / "manifest.jsonl",
+    ]
+    if frozen.pilot_evidence:
+        files.append(frozen.pilot_evidence)
+    return {str(p.relative_to(frozen.root)): file_sha(p) for p in files}
+
+
+def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path:
+    """Publish a write-once campaign and selected source IDs. Never submit jobs."""
+    inputs = _inputs(config, stage=stage)
+    profiles, evidence = inputs.profiles, inputs.evidence
     all_profiles = profiles
     if stage:
         chosen = pilot_apis(
             profiles, config.sampling_seed, sweep=stage in ("functional", "sweep")
         )
         profiles = {api: profiles[api] for api in chosen}
-    order, weights = _assign(config, profiles, evidence)
+    selected, selected_ids = _selection(config, profiles)
+    order, weights = _assign(config, profiles, evidence, selected)
     root = config.root
     root.mkdir(parents=True, exist_ok=False)
     for name in ("environments", "corpus", "items"):
         (root / name).mkdir()
-    envs = {v: root / "environments" / f"{v}.json" for v in VERSIONS}
-    frozen = replace(
-        config,
-        api_list=root / "apis.txt",
-        search_policy=root / "search_policy.json",
-        environments=envs,
-        corpus_index=root / "corpus/index.json",
-        pilot_evidence=root / "pilot.json" if config.pilot_evidence else None,
-    )
+    frozen = _frozen_config(config)
     atomic_write(frozen.api_list, ("\n".join(profiles) + "\n").encode())
-    atomic_write(frozen.search_policy, config.search_policy.read_bytes())
-    if config.pilot_evidence and frozen.pilot_evidence:
-        atomic_write(frozen.pilot_evidence, config.pilot_evidence.read_bytes())
-    for v, path in envs.items():
-        atomic_write(path, config.environments[v].read_bytes())
-    selected = {}
-    for api, rows in profiles.items():
-        selected[api] = select_cases(api, len(rows), config)
+    atomic_json(frozen.search_policy, asdict(inputs.policy))
+    if inputs.pilot_record is not None and frozen.pilot_evidence:
+        atomic_write(frozen.pilot_evidence, inputs.pilot_record)
+    for v, path in frozen.environments.items():
+        atomic_write(path, inputs.environments[v])
     # Link immutable artifacts once. All workers verify actual bytes on load.
-    index = _read(config.corpus_index)
+    index = inputs.index
+    corpus = corpus_fingerprint(index["apis"])
     for api, rows in index["apis"].items():
         validate_api(api)
         if api not in profiles:
@@ -523,15 +683,6 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
         )
         queues[node] += 1
     atomic_write(root / "manifest.jsonl", ("\n".join(lines) + "\n").encode())
-    files = [
-        frozen.api_list,
-        frozen.search_policy,
-        *envs.values(),
-        frozen.corpus_index,
-        root / "manifest.jsonl",
-    ]
-    if frozen.pilot_evidence:
-        files.append(frozen.pilot_evidence)
     times = {}
     for item, weight in weights.items():
         group = item.rsplit("/", 1)[0]
@@ -570,14 +721,12 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
         },
         "strata": strata(all_profiles, config.sampling_seed) if config.pilot else [],
         "selected": selected,
-        "selected_ids": {
-            api: [profiles[api][i]["id"] for i in ix] for api, ix in selected.items()
-        },
-        "corpus": corpus_fingerprint(_read(config.corpus_index)["apis"]),
-        "policy": SearchPolicy.from_mapping(_read(config.search_policy)).fingerprint(),
-        "checksums": {str(p.relative_to(root)): file_sha(p) for p in files},
+        "selected_ids": selected_ids,
+        "corpus": corpus,
+        "policy": inputs.policy.fingerprint(),
+        "checksums": _checksums(frozen),
         "estimate": plan,
-        "created_by": "mirage-campaign-v1",
+        "created_by": CAMPAIGN_SCHEMA,
     }
     atomic_json(root / "campaign.json", data)
     atomic_write(root / "campaign.sha256", file_sha(root / "campaign.json").encode())
@@ -593,13 +742,20 @@ def read_campaign(root: Path) -> CampaignConfig:
     ):
         raise OSError("campaign checksum mismatch")
     data = _read(root / "campaign.json")
-    for name, expected in data["checksums"].items():
-        if file_sha(root / name) != expected:
-            raise OSError(f"changed campaign file {name}")
-    config = CampaignConfig.resolve(data["settings"], root)
-    if root.resolve() != config.root:
-        raise ValueError("campaign root mismatch")
-    _validate(config)
+    settings = data.get("settings")
+    if (
+        data.get("created_by") != CAMPAIGN_SCHEMA
+        or "stage" not in data
+        or not isinstance(settings, dict)
+        or set(settings) != {f.name for f in fields(CampaignConfig)}
+    ):
+        raise ValueError("unsupported or incomplete frozen campaign")
+    config = CampaignConfig.resolve(settings, root)
+    if root.resolve() != config.root or config != _frozen_config(config):
+        raise ValueError("campaign root or frozen file path mismatch")
+    if _checksums(config) != data.get("checksums"):
+        raise OSError("missing or changed campaign file checksum")
+    _inputs(config, stage=data["stage"], frozen=data)
     return config
 
 
@@ -629,8 +785,34 @@ def item_binding(
 
 
 def manifest_rows(root: Path) -> Iterator[tuple[Item, int]]:
-    """Iterate an already verified manifest in frozen dispatch order."""
+    """Verify the complete matrix before returning work in frozen dispatch order."""
+    apis = read_apis(root / "apis.txt")
+    expected = {f"{group}/{api}" for group in GROUPS for api in apis}
+    nodes = _read(root / "campaign.json")["settings"]["nodes"]
+    positions: Counter[int] = Counter()
+    rows = []
     with (root / "manifest.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
-            yield Item.parse(row["item"]), row["node"]
+            name, node = row["item"], row["node"]
+            weight = row.get("weight")
+            if (
+                name not in expected
+                or type(node) is not int
+                or not 0 <= node < nodes
+                or type(row["position"]) is not int
+                or row["position"] != positions[node]
+                or not isinstance(weight, (int, float))
+                or isinstance(weight, bool)
+                or not math.isfinite(weight)
+                or weight < 0
+            ):
+                raise ValueError(
+                    "invalid item, placement or queue position in manifest"
+                )
+            expected.remove(name)
+            positions[node] += 1
+            rows.append((Item.parse(name), node))
+    if not rows or expected:
+        raise ValueError("incomplete campaign matrix")
+    yield from rows
