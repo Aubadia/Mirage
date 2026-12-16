@@ -68,7 +68,7 @@ mirage_cli() {
     case "$1" in
         preflight|replay) gpus=1 ;;
     esac
-    sbatch --wait --gpus-per-node="$gpus" --output="$BASE/logs/$1-%j.log" \
+    sbatch --wait --partition=h200_256gpu --mem="${CLI_RAM:-96G}" --gpus-per-node="$gpus" --output="$BASE/logs/$1-%j.log" \
         scripts/nano4.sbatch --cli "$@"
 }
 mirage_cli init "$SETUP" --output-root "$RUNS" --apis "$CENTAUR/torch_apis.txt"
@@ -95,7 +95,7 @@ Without `--apis`, `init` uses only `torch.matmul` as an example. Without `--outp
 | `alias_work_limit`, `inspection_limit` | 100,000 placement steps and 1,048,576 logical elements for bounded enumeration. Unproven alias relationships cannot qualify. |
 | API policies | Review the representation-dependent and stochastic exclusions, overlap restrictions, mutation exclusions and RO allow/deny lists in the generated JSON. |
 | Formal search | Seed 42, length at most 5, 256 paths per primary, 32 reverse branches per path, one CPU thread per worker. An empty tensor issues no paths. |
-| Pilot | Sampling seed 0, up to 20 source rows per sampled API, initially 16 GiB per worker. Provisional heartbeat interval 5 s, heartbeat timeout 60 s, phase timeouts 600 s. |
+| Pilot | The generic template allows 20 per API. The 16-H200 pilot uses seed 0 and at most two originals for each comparable sample, 16 GiB per ordinary worker and a 134 GiB single-worker capacity trial. Provisional heartbeat interval 5 s, heartbeat timeout 60 s, phase timeouts 600 s. |
 
 Adjust the [policy](../src/mirage/mutation/policy.py) before the first pilot. A policy change requires a new pilot and campaign. The setup files remain editable. Only editable settings can inherit defaults. Each frozen campaign has its own complete resolved policy, checksums and selected IDs. The reader verifies the schema, file references, stage, settings, policy and ordered source indices and IDs. Queue validation checks complete matrix membership, node indices, weights and positions before dispatch. Historical records remain inspectable with a compatible reader. Dispatch verifies the current Mirage sources against preflight before claiming work. A changed implementation requires new preflights and pilot evidence.
 
@@ -110,7 +110,7 @@ The CLI uses `prepare --inputs` or the checkout's `.tmp/fuzz_inputs` directory. 
 The default Linux launcher needs `bwrap`, an allocation with enforced GPU access, and permission to create isolated process and network namespaces. Workers receive a clean environment, read-only code, verified metadata, the current API's inputs, a writable item directory and disposable scratch. Replay opens the selected history read-only. Provide `--library-root /path/to/library-tree` for any additional required runtime libraries. Where the site provides its own equivalent isolation, pass `--isolation-prefix /path/to/argv.json` to preparation and both preflights. The file is a JSON array of launcher arguments preceding the Python command. The available placeholders are `{python}`, `{src}`, `{centaur}`, `{work}`, `{output}`, `{apis}`, `{inputs}`, `{campaign}` and `{item}`. Mount the required paths at their original locations. Only scratch and the active worker's item directory need write access. Keep login homes, credentials and unrelated files outside the container.
 
 ```bash
-MIRAGE_LAUNCHER_PYTHON="$W/2.7.1/bin/python" mirage_cli prepare --centaur-root "$CENTAUR" \
+CLI_RAM=960G MIRAGE_LAUNCHER_PYTHON="$W/2.7.1/bin/python" mirage_cli prepare --centaur-root "$CENTAUR" \
     --inputs "$INPUTS" --apis "$SETUP/apis.txt" --output "$SETUP/corpus"
 
 # Run the following GPU commands only when ready for compatibility checks.
@@ -124,82 +124,142 @@ Inspect both environment files. Require a passed gate, the intended CUDA builds,
 
 Address a failed gate and use a fresh output location on the next attempt. An environment file with a failed status records the exception when the isolated process can finish writing it. A launch failure or abrupt termination may leave only the job log. Verify shared locks, sync and atomic renames across compute nodes during the separate recovery check.
 
-## 4. Measure the pilot
+## 4. Measure the 16-H200 pilot
 
-Run these stages in order. Keep `mirage_cli`, `MIRAGE_LAUNCHER_PYTHON` and the path variables from step 1 in your submission shell. Submit from the Mirage checkout. Review `status` and the item records for each stage before using its measurements. All names below designate separate histories.
+Use the [approved tier plan](../specs/parallel_execution.md#large-input-scheduling-and-admission) for this milestone. A setup without `tiers` selects the earlier single-policy protocol. It cannot use the new evidence. Require matching source digests and fresh preflights for both builds. Record physical free bytes on the run filesystem immediately after the full corpus is published. Reuse that measurement for the entire campaign.
 
-The [Slurm template](../scripts/nano4.sbatch) requests account `ACD115198`, partition `8gpus`, one node, eight host CPUs, one GPU and four hours. It sources `$HOME/.bashrc`, prints start and end times and reports elapsed seconds. For G GPUs per node, W slots per GPU and T CPU threads per worker, request at least G × (W × T + 1) CPUs on each node. Each GPU step asks Slurm for one GPU, and each worker verifies that only `cuda:0` is visible. The allocator fractions must fit together with measured non-allocator headroom.
+Use partition `h200_256gpu` and allocate enough host memory for each Slurm operation. Submit Python setup work inside a CPU batch script from the repository root using the [batch template](../AGENTS.md#local-and-slurm-execution). Set `PYTHONPATH="$PWD/src"`. Pass the measured free byte count as `FREE_AFTER_FREEZE`. The two headroom values below come from measurement 1048094. Re-establish them after a hardware or worker change.
 
-### Functional check and sweep
+```python
+import json
+import os
+from dataclasses import asdict
+from pathlib import Path
+from mirage.cluster.resources import TierPlan
+
+setup = Path(os.environ["SETUP"])
+table = json.loads((setup / "corpus/index.json").read_bytes())["apis"]
+plan = TierPlan.build(
+    table,
+    free_bytes_after_freeze=int(os.environ["FREE_AFTER_FREEZE"]),
+    ordinary_headroom_gib=8,
+    large_headroom_gib=2,
+)
+options = json.loads((setup / "campaign.json").read_bytes())
+options.update(
+    tiers=asdict(plan),
+    nodes=4,
+    gpus_per_node=4,
+    workers_per_gpu=1,
+    pilot=True,
+    sampling_seed=0,
+    max_cases_per_api=2,
+    gpu_memory_gib=16,
+)
+with (setup / "tiered.json").open("x") as out:
+    json.dump(options, out)
+print(plan.fingerprint(), plan.capacity_indices())
+```
+
+Any input with at least 1 GiB of logical tensor bytes promotes the entire API. Every release and configuration keeps that tier, including the rows omitted from the pilot. The capacity diagnostic exercises the two highest API maxima, the closest maximum above or at the threshold and an eligible small mutation witness in the large tier. CPU and CUDA inputs, completed calls, applicable RO observations and exact replays are required in both builds.
+
+### Controls and capacity
+
+The functional check and each feasible sweep use the same eight ordinary APIs in independent histories. Capacity uses a separate single-device history with one worker at 134 GiB. The five ordinary controls may run concurrently with distinct allocations. Keep timings separate. Run `status` through `mirage_cli` on completed histories before using them.
 
 ```bash
-CFG="$SETUP/campaign.json"
+CFG="$SETUP/tiered.json"
+CPUS=10
+HEADROOM_GIB=8
+card=(--partition=h200_256gpu --nodes=1 --gpus-per-node=1 --cpus-per-task="$CPUS")
+mixed=(--partition=h200_256gpu --nodes=1 --gpus-per-node=4 --cpus-per-task=40 --mem=1600G)
+mirage_cli pilot "$CFG" --stage capacity --name capacity
+sbatch "${card[@]}" --mem=1120G --time=12:00:00 scripts/nano4.sbatch "$RUNS/capacity"
 mirage_cli pilot "$CFG" --stage functional --name functional
-sbatch scripts/nano4.sbatch "$RUNS/functional"
-# After completion
-mirage_cli status "$RUNS/functional"
-
-# Example for 8 CPUs per GPU and enough memory for four 16 GiB workers.
-CPUS=8
-sweep_workers=(1 2 4)
+sbatch "${card[@]}" --mem=160G scripts/nano4.sbatch "$RUNS/functional"
 sweeps=()
-for w in "${sweep_workers[@]}"; do
+for w in 1 2 4 8; do
     mirage_cli pilot "$CFG" --stage sweep --workers-per-gpu "$w" --name "sweep-w$w"
     sweeps+=("$RUNS/sweep-w$w")
-    sbatch --cpus-per-task="$CPUS" scripts/nano4.sbatch "$RUNS/sweep-w$w"
+    sbatch "${card[@]}" --mem=160G scripts/nano4.sbatch "$RUNS/sweep-w$w"
 done
 ```
 
-Include every feasible point from 1, 2, 4 and 8. Adjust the example to the allocation and device capacity. Eight workers need at least nine CPUs per GPU with one thread each, and at least 128 GiB of allocator space plus headroom with the initial limits. The single-slot control is required. A timed sweep interrupted by a planned stop belongs in a separate history. Compare the recorded proposals, coverage, results, resource samples and longest gaps before accepting a common slot count.
+Select the highest throughput among safe, comparable points. A tie uses fewer workers. W=8 is the target. If it does not win, report the measurements for review. All points must fit the measured allocator and non-allocator limits plus one CPU for the supervisor. Do not change W or a tier after freeze.
 
-Set `HEADROOM_GIB` from measured memory usage and the required site margin. The next commands reuse the completed roots. Review the `infeasible`, `missing_checks`, `concurrency` and `workers_per_gpu` fields of each report. A rejected point cannot win even when its measured throughput is higher.
+### Replay and measured settings
+
+After completion, request the precise replay coordinates. The first report remains unaccepted. Use only the entries in `capacity.required_replays`. Each contains the exact item and case ID. Submit the following replay command once for each entry with its own new JSON output path in `RECEIPTS`. Use sufficient CPU RAM for verification and replay. Replay uses the item's pinned build, the same GPU quota and a read-only journal.
 
 ```bash
-: "${HEADROOM_GIB:?Supply the measured GPU memory margin in GiB}"
+RECEIPTS="$SETUP/capacity-replays"
+mkdir "$RECEIPTS"
 pilot_evidence() {
     mirage_cli pilot-report --functional "$RUNS/functional" --sweep "${sweeps[@]}" \
-        --available-cpus "$CPUS" --headroom-gib "$HEADROOM_GIB" "$@"
+        --capacity "$RUNS/capacity" --available-cpus "$CPUS" --headroom-gib "$HEADROOM_GIB" "$@"
 }
-pilot_evidence --output "$SETUP/sweep.json"
+pilot_evidence --output "$SETUP/requests.json"
+# Repeat for each recorded ITEM, CASE_ID and unique RECEIPT name.
+sbatch "${card[@]}" --mem=1120G --time=12:00:00 scripts/nano4.sbatch --cli \
+    replay "$RUNS/capacity" --item "$ITEM" --case-id "$CASE_ID" --output "$RECEIPTS/$RECEIPT.json"
+# After every replay has completed
+pilot_evidence --capacity-replays "$RECEIPTS" --output "$SETUP/sweep.json"
 ```
 
-### One node and four nodes
+The receipt directory must have exactly one matched result per requested case and no unrelated JSON files. A bare device allocation, a missing replay, a comparison against a different campaign or a resource error blocks the mixed stages. Capacity data stay outside RQ analysis. Use `pilot-report` for capacity and `analyze` only for full research matrices.
+
+### Mixed placement and recovery
+
+Each mixed stage uses the same 32-API stratified sample and original IDs, with any supplemental tier recorded separately. Each node reserves 1,024 GiB for the designated GPU, 160 GiB for each other GPU and 96 GiB for the controller and overhead. On each node the designated GPU drains its large queue before it checks available memory again and opens ordinary slots. A low filesystem reserve stops new claims.
 
 ```bash
 mirage_cli pilot "$CFG" --stage node --name one-node --evidence "$SETUP/sweep.json"
-sbatch --cpus-per-task="$CPUS" scripts/nano4.sbatch "$RUNS/one-node"
-# After completion
-pilot_evidence --node "$RUNS/one-node" --output "$SETUP/model.json"
-
-mirage_cli pilot "$CFG" --stage four --name four-nodes --evidence "$SETUP/model.json"
-sbatch --array=0-3 --cpus-per-task="$CPUS" scripts/nano4.sbatch "$RUNS/four-nodes"
+sbatch "${mixed[@]}" scripts/nano4.sbatch "$RUNS/one-node"
+# After the one-node validation
+pilot_evidence --capacity-replays "$RECEIPTS" --node "$RUNS/one-node" --output "$SETUP/model.json"
+MODEL="$SETUP/model.json"
+storage_args=()
 ```
 
-The one-node report evaluates placement with leave-one-API-out fits across both builds. B2 requires identifiable fits, a shorter simulated makespan and no worse imbalance. Otherwise all queues use B1. Review held-out predictions, residuals, timing at ten originals, extrapolated APIs and the predicted four-node makespan. Missing calibration yields an unavailable time estimate. The simulated item-only duration is `estimate.makespan`. When launcher and shutdown measurements are available, `estimate.total_seconds` adds the largest measured combined startup and shutdown cost for a node once. This estimate excludes queue delays. Each phase deadline uses its own verified time gaps.
-
-### Separate stop and recovery check
-
-Use the same four-node settings and a new history. Arrange a Slurm time warning while an item is active. The template requests a warning 180 seconds before the limit. Use a short window suitable for your measured item lengths. The 10-minute window below is an example. After the first allocation stops, identify a host with an unfinished item from the `worker` event returned by `FileJournal.events()` (see section 5). Exclude that host on the next submission to demonstrate cross-node resumption.
+Inspect `storage.fits` and the per-item values in `storage.measurements.ordinary.writers`. When the projection fits, continue with the four-node pilot below. A failed projection blocks formal execution. If one ordinary API's extrapolated peak causes the shortfall, the approved full-input storage diagnostic can measure that API separately. Use the following commands **only for that failed model**. The API comes from the model. The diagnostic uses the measured concurrency on one GPU and runs both builds and all eight configurations over the API's entire corpus.
 
 ```bash
-mirage_cli pilot "$CFG" --stage recovery --name recovery --evidence "$SETUP/model.json"
-sbatch --array=0-3 --time=00:10:00 --cpus-per-task="$CPUS" \
-    scripts/nano4.sbatch "$RUNS/recovery"
-# After the planned stop
-mirage_cli status "$RUNS/recovery"
-: "${OLD_NODE:?Set the former host of an interrupted item}"
-sbatch --array=0-3 --exclude="$OLD_NODE" --cpus-per-task="$CPUS" \
-    scripts/nano4.sbatch "$RUNS/recovery"
-# After recovery and the timed four-node run both finish
-pilot_evidence --node "$RUNS/one-node" --four "$RUNS/four-nodes" \
-    --recovery "$RUNS/recovery" --output "$SETUP/verified.json"
+mirage_cli pilot "$CFG" --stage storage --name storage --evidence "$MODEL"
+sbatch "${card[@]}" --mem=160G --time=12:00:00 scripts/nano4.sbatch "$RUNS/storage"
+# After all sixteen items complete
+mirage_cli status "$RUNS/storage"
+storage_args=(--storage "$RUNS/storage")
+MODEL="$SETUP/measured-space.json"
+pilot_evidence --capacity-replays "$RECEIPTS" --node "$RUNS/one-node" \
+    "${storage_args[@]}" --output "$MODEL"
 ```
 
-The separate recovery history must show a controlled stop, a worker on a different node for that item and equivalent observations. If no stop was witnessed, repeat this check under a fresh name with a suitable time limit. Review both environments and resolve failures, timeouts or nondeterminism before proceeding. Only a report with `accepted: true` can supply the formal settings.
+Keep the failed report and its independent diagnostic. Review `storage.supplement` for the initial projection, campaign identities, ordered source IDs, job windows, completion digests and allocated bytes. A file shared between completed items counts in full toward each writer's pre-sharing size. The revised peak includes every other API's projection and every measured sample floor. The retained-data estimate and reserve remain in effect. Keep passing the same `--storage` path to subsequent reports. The formal freeze reopens this history. The diagnostic contributes no placement, timing calibration, training state or research counts.
+
+### Four-node repeat and controlled stop
+
+Use the model with the verified storage measurements when a diagnostic was required. Check that the remaining stages are the four-node repeat and recovery.
+
+```bash
+mirage_cli pilot "$CFG" --stage four --name four-nodes --evidence "$MODEL"
+sbatch "${mixed[@]}" --array=0-3 scripts/nano4.sbatch "$RUNS/four-nodes"
+# Independent, untimed recovery. Set STOP_WINDOW from the observed overlap of both tiers.
+mirage_cli pilot "$CFG" --stage recovery --name recovery --evidence "$MODEL"
+sbatch "${mixed[@]}" --array=0-3 --time="$STOP_WINDOW" scripts/nano4.sbatch "$RUNS/recovery"
+# Require all previous owners to have exited. Exclude former hosts of both witnesses.
+sbatch "${mixed[@]}" --array=0-3 --exclude="$OLD_NODES" scripts/nano4.sbatch "$RUNS/recovery"
+# After both histories complete
+pilot_evidence --capacity-replays "$RECEIPTS" --node "$RUNS/one-node" "${storage_args[@]}" \
+    --four "$RUNS/four-nodes" --recovery "$RUNS/recovery" --output "$SETUP/verified.json"
+```
+
+The Slurm warning is requested 180 seconds before expiry. Recovery requires a recorded stop of an unfinished item in each tier and matching results after resumption on other physical hosts. Review all per-tier observed and censored gaps, job windows, physical UUIDs and handoffs. Independent leave-one-API-out fits must both be identifiable for B2 and jointly improve makespan without worsening imbalance. Otherwise the entire campaign uses B1. Missing calibration leaves the ETA unavailable. Zero-weight item startup is reported separately.
+
+Review `storage.measurements`, projected retained data, simultaneous copies, free space and the 10% reserve. The estimate uses measured filesystem blocks and counts verified hard links once. Host memory, disk and run time remain subject to unsampled outputs. Only an accepted report with no missing checks and sufficient current free space admits formal execution.
 
 ## 5. Freeze and submit the full matrix
 
-The formal manifest restores the entire included corpus. No strategy observations transfer from the pilot. The example uses four one-GPU node tasks. Choose the node count for the approved allocation and adjust the Slurm array upper bound accordingly.
+The formal manifest restores the entire included corpus. No strategy observations transfer from the pilot. Use the four logical nodes, four physical H200 devices per node and the same tier policy verified in step 4.
 
 ```bash
 NODES=4
@@ -208,7 +268,7 @@ formal=(manifest "$CFG" --formal --name milestone-01 --nodes "$NODES" \
 mirage_cli "${formal[@]}" --check-only
 mirage_cli "${formal[@]}"
 ROOT="$RUNS/milestone-01"
-MIRAGE_SUBMITTED_AT=$(date +%s) sbatch --array="0-$((NODES-1))" --time=48:00:00 --cpus-per-task="$CPUS" \
+MIRAGE_SUBMITTED_AT=$(date +%s) sbatch "${mixed[@]}" --array="0-$((NODES-1))" --time=48:00:00 \
     scripts/nano4.sbatch "$ROOT"
 mirage_cli status "$ROOT"
 ```
@@ -227,7 +287,11 @@ Within an item, byte-identical buffers share a SHA-256 reference. A writer may r
 
 Format 3 can also compress large buffers with biased high bytes, such as saved float64 upstream gradients. For an eligible 1–32 MiB buffer with a whole number of eight-byte words, the writer can separate byte positions and Huffman-code the last two planes. It uses this encoding only when the complete frame saves over 6.25% of the original bytes. The reader recognizes the versioned frame, bounds its decoded length, restores all eight bytes of every word and verifies the original SHA-256. The operation treats tensor data as bytes, including NaN payloads and signed zeros. Replay still uses the recorded gradient values. Use the matching Mirage revision to read new campaigns. The reader also accepts earlier raw and zlib buffers.
 
+For a buffer larger than 32 MiB the writer can store the first four bytes of every eight-byte word when the other four bytes are all zero. An aligned sample estimates whether this will save space. The encoder checks **every word** before publishing this format. Even a single sign bit in the omitted half forces a lossless fallback. The reader derives the full size from the stored body, restores the omitted bytes and verifies the original SHA-256. Both encoding and reconstruction process the words in pages. Portable input files keep their existing byte format. Workers check the full file hash before decoding and report actual bytes processed during large reads and source hashing.
+
 After a worker exits and the supervisor validates its final item, byte-identical external buffers of at least 256 KiB can share a read-only inode within that campaign. The supervisor takes the item lease without waiting and verifies the SHA-256 of each substitute before replacing a file. Busy items stay separate. The optional `.buffers/` directory is a hard-link index. Workers do not use the index, and replay needs only the files inside the item directory. Logs, learned state, claims, checkpoints, summaries and completion markers stay private. If hard links are unavailable, files stay separate. Use one `du` invocation on the campaign root to count physical storage. Summing independent per-item measurements counts shared buffers more than once. Preserve hard links when copying a complete campaign. Unlinking an index entry is safe. Never change permissions and overwrite a buffer in place, since damage to a shared inode affects every linked item.
+
+The first native Centaur output comparison switches the worker's progress clock to `comparison`. Each returned `compare_two` call reports a distinct output ordinal. These live signals do not create extra journal entries or verdicts. A long tuple can still be making progress while the latest committed event is a device completion. An individual stalled comparison remains subject to the full phase deadline, even while heartbeats continue. For interrupted comparisons use the supervisor record and the durable CO evidence. Never infer a verdict from a progress signal.
 
 To check progress, submit `mirage_cli status "$ROOT"` and read its job log. For programmatic access, open [FileJournal](../src/mirage/storage/journal.py) in read-only mode, call `verify_binding(item_id, campaign_sha256)`, iterate over `events()` for metadata and use `load(tuple(event["key"]))` for a complete record. Direct text searches of the JSONL files cannot count events. The reader checks the commit chain, referenced files and committed log offsets. It also supports formats 1 and 2. A resumed item keeps its existing format and requires the matching frozen environment.
 
