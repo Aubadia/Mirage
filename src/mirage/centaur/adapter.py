@@ -48,7 +48,7 @@ from mirage.mutation.groups import Inapplicable
 from mirage.mutation.policy import policy, validate_config
 from mirage.oracle.comparison import compare_case
 from mirage.storage.events import bind_search
-from mirage.storage.wire import copy_inputs, pack, sha
+from mirage.storage.wire import copy_inputs, pack, packed_sha
 
 __all__ = ["CentaurAdapter", "CentaurBindings", "using_centaur"]
 
@@ -111,8 +111,26 @@ def _co(log: CaseLog, *, entry: Mapping[str, Any] | None = None) -> TestResult:
             claims.append(cap.coords)
             return result
 
+        # Centaur compares tuple outputs one at a time. Report the native loop's
+        # real advances without persisting partial verdicts or repeating calls.
+        compare_two = getattr(oracle, "compare_two", None) if log.journal else None
+        completed = 0
+
+        def hooked_compare(*args: Any, **kwargs: Any) -> Any:
+            nonlocal completed
+            assert log.journal is not None and compare_two is not None
+            prefix = ("comparisons", log.cid, "co")
+            if not completed:
+                log.journal.progress("comparison", (*prefix, "compare"))
+            result = compare_two(*args, **kwargs)
+            completed += 1
+            log.journal.progress("comparison", (*prefix, "output", str(completed)))
+            return result
+
         try:
             oracle.run = hooked_run
+            if compare_two is not None:
+                oracle.compare_two = hooked_compare
             # Centaur's evaluation main passes 1e-2 explicitly to oracle_diff.
             result = oracle.oracle_diff(
                 base.api, copy_inputs(base.input_dict), atol=1e-2, lib="torch"
@@ -145,6 +163,8 @@ def _co(log: CaseLog, *, entry: Mapping[str, Any] | None = None) -> TestResult:
             raise IntegrationError(f"Centaur integration failed: {exc}") from exc
         finally:
             oracle.run = run
+            if compare_two is not None:
+                oracle.compare_two = compare_two
     duration = time.monotonic() - start
     log.save(
         "comparisons",
@@ -500,13 +520,21 @@ class CentaurAdapter:
             ):
                 raise ValueError("missing, duplicate or mismatched corpus identity")
             seen.add(case.corpus_id)
+
+            def advance(phase: str, n: int, source_index: int = index) -> None:
+                if journal:
+                    journal.progress(
+                        "materialization",
+                        ("executions", "source", str(source_index), phase, str(n)),
+                    )
+
             _record_once(
                 journal,
                 ("executions", "source", str(index)),
                 {
                     "event": "source",
                     "corpus_id": case.corpus_id,
-                    "sha256": sha(pack(case.input_dict)),
+                    "sha256": packed_sha(case.input_dict, advance),
                 },
             )
             if journal:
