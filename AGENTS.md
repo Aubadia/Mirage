@@ -89,6 +89,37 @@ The headings **Requirements** and **Design** are optional. When either heading a
 - **Humans author and approve specifications.** Agents may review human-authored drafts and flag gaps or inconsistencies.
 - **Before each implementation task**, verify that every affected component has a file at `specs/<component_name>.md`, that it has passed human review, and that it matches the approved specification in Notion. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
 
+## Minimal Change and Scope Control
+
+- Make the smallest sufficient change necessary to satisfy the user's request.
+- Treat the requested scope as a strict boundary, not a suggestion.
+- Preserve existing content, structure, terminology, formatting, interfaces, and behavior unless changing them is necessary for the requested task.
+- Do not rewrite entire files when localized edits are sufficient.
+- Do not perform unsolicited refactoring, renaming, reformatting, cleanup, or architectural changes.
+- Do not modify unrelated files or sections, even if you identify potential improvements. Report such improvements separately.
+- For documentation and academic writing, preserve the original wording and organization of all unaffected sections.
+- If satisfying the request requires substantial changes beyond the original scope, explain why and obtain explicit approval before proceeding.
+- Before completing the task, inspect the diff and revert any unnecessary changes introduced by the current task. Preserve pre-existing user changes.
+- Record nontrivial assumptions, decisions, and deviations in the corresponding `[TaskName]_decision.md`.
+
+Every changed line must have a clear justification directly related to the user's request.
+
+## Experiment Artifact Lifecycle Management
+
+- Maintain a single authoritative version of the experimental implementation, configuration, and corresponding results.
+- After modifying the implementation, experimental methodology, configuration, or evaluation protocol, audit all existing experimental artifacts for consistency with the current version.
+- Proactively identify and remove obsolete or redundant experimental artifacts, including outdated results, logs, checkpoints, intermediate files, temporary scripts, and generated reports, when they satisfy all of the following conditions:
+  - They are no longer consistent with the current experimental implementation or methodology, or have been superseded by equivalent validated artifacts.
+  - They are no longer referenced by active experiments, analysis scripts, reports, or documentation.
+  - They are not required for reproducibility, historical comparisons, regression testing, or future experiments.
+- Do not retain obsolete artifacts merely for archival purposes unless explicitly requested.
+- Before deletion, verify artifact dependencies and ensure that no active or pending experiment relies on them. If an artifact's future usefulness cannot be confidently determined, ask for clarification before deleting it.
+- Record all cleanup decisions in the corresponding `[TaskName]_decision.md`, including:
+  - Which artifacts were removed.
+  - Why they were considered obsolete or redundant.
+  - How their lack of remaining dependencies was verified.
+- Perform this audit and cleanup as part of task completion, rather than waiting for an explicit cleanup request.
+
 ## Task decisions and completion
 
 For **every user-requested implementation or modification**, create and maintain `docs/decisions/[TaskName]_decision.md`. Replace `[TaskName]` with a descriptive task name. Start the log when work begins and update it as evidence, scope, and implementation change.
@@ -101,9 +132,13 @@ For **every user-requested implementation or modification**, create and maintain
 
 When optimizing, improving, or refactoring, modify the current implementation by default. Avoid permanent parallel copies such as `v1`, `v2`, and `v3`. Temporary implementations are permitted for development, experimentation, and evaluation.
 
-- Once a final implementation is selected, consolidate it into one canonical implementation. Remove obsolete implementations, redundant configurations, temporary entry points, and stale references. Preserve historical implementations through Git history.
-- Update every affected caller, experiment runner, script, configuration, test, and document. Check actual imports, command resolution, defaults, and overrides. A missing or invalid selection must never silently run an obsolete implementation.
-- Keep explicitly required experimental baselines and ablations. Label their purpose and selection clearly and distinguish them from the canonical implementation.
+Use stable names that describe the component or its behavior across code, public interfaces, configuration, specifications, documentation, and operational workflows. Keep temporary experiment IDs, optimization rounds, internal version labels, and codenames out of canonical names and defaults.
+
+- Once a final implementation is selected, consolidate it into one canonical implementation. Remove obsolete implementations, redundant configurations, temporary names and entry points, and stale references. Preserve historical implementations through Git history.
+- Update every affected caller, experiment runner, script, configuration, test, and document. Check actual imports, command resolution, defaults, and overrides. Verify that someone unfamiliar with the experiments can configure, run, document, and explain the canonical implementation. A missing or invalid selection must never silently run an obsolete implementation.
+- Keep explicitly required experimental baselines and ablations. Name each by its purpose or how it differs from the canonical implementation and document how to select it.
+- In user-facing communication, reports, and decision logs, describe experiments by purpose, workload, and relevant settings. Include historical labels only when needed to locate or distinguish evidence.
+- Preserve original artifacts, execution records, and evidence references without renaming or rewriting them for consistency. Retain identifiers needed for reproducibility, including framework versions, requirement IDs, Git revisions, and job IDs.
 - If existing decisions and experimental evidence do not determine the intended implementation, ask the user before selecting or removing one.
 
 ### Completion checks
