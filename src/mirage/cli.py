@@ -116,8 +116,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     evidence.add_argument("--sweep", nargs="+", type=Path, required=True)
     evidence.add_argument("--node", type=Path)
+    evidence.add_argument("--capacity", type=Path)
+    evidence.add_argument("--capacity-replays", type=Path)
     evidence.add_argument("--functional", type=Path)
     evidence.add_argument("--recovery", type=Path)
+    evidence.add_argument(
+        "--storage", type=Path, help="verified full-input storage diagnostic history"
+    )
     evidence.add_argument(
         "--available-cpus", type=int, help="CPUs per GPU available for the sweep"
     )
@@ -202,9 +207,9 @@ def _configured(args: argparse.Namespace) -> CampaignConfig:
     data = json.loads(args.config.read_bytes())
     if args.command == "pilot":
         data["nodes"] = 4 if args.stage in ("four", "recovery") else 1
-        if args.stage in ("functional", "sweep"):
+        if args.stage in ("capacity", "functional", "sweep"):
             data["gpus_per_node"] = 1
-        if args.stage == "functional":
+        if args.stage in ("capacity", "functional"):
             data["workers_per_gpu"] = 1
     elif args.formal:
         data.update(pilot=False, max_cases_per_api=None)
@@ -212,6 +217,9 @@ def _configured(args: argparse.Namespace) -> CampaignConfig:
         data["pilot_evidence"] = str(args.evidence.resolve())
         report = json.loads(args.evidence.read_bytes())
         data.update(measured_settings(report))
+    if args.command == "pilot" and args.stage == "storage":
+        # The failed node model describes four GPUs and a capped sample.
+        data.update(gpus_per_node=1, max_cases_per_api=None)
     for field in ("name", "nodes", "gpus_per_node", "workers_per_gpu"):
         if (value := getattr(args, field, None)) is not None:
             data[field] = value
@@ -289,7 +297,10 @@ def dispatch(argv: list[str]) -> int:
                     args.four,
                     args.headroom_gib,
                     functional=args.functional,
+                    capacity=args.capacity,
+                    capacity_replays=args.capacity_replays,
                     recovery=args.recovery,
+                    storage=args.storage,
                     available_cpus=args.available_cpus,
                 ),
                 args.output,

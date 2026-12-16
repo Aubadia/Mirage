@@ -406,6 +406,11 @@ def _projection(group: str, counts: Counter[str]) -> dict[str, int]:
 def analyze(root: Path, confirmations: Path | None = None) -> dict[str, Any]:
     """Use reviewed, reproduced findings only, never promote mismatches automatically."""
     config = read_campaign(root)
+    campaign = json.loads((root / "campaign.json").read_bytes())
+    if campaign["stage"] in ("capacity", "storage"):
+        raise ValueError(
+            f"{campaign['stage']} diagnostics are excluded from research counts. Use pilot-report"
+        )
     verified: dict[tuple[str, str, str], list[tuple[str, bool]]] = defaultdict(list)
     historical: dict[str, set[str]] = defaultdict(set)
     if confirmations:
@@ -426,7 +431,6 @@ def analyze(root: Path, confirmations: Path | None = None) -> dict[str, Any]:
             verified[item, row["case_id"], row["source"]].append((bug, historic))
             if historic:
                 historical[item.split("/")[0]].add(bug)
-    campaign = json.loads((root / "campaign.json").read_bytes())
     binding = file_sha(root / "campaign.json")
     report: dict[str, Any] = {
         "campaign": config.name,

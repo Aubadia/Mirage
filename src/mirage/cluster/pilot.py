@@ -9,14 +9,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mirage.cluster.admission import (
+    capacity_calls,
+    cross_host,
+    measurement_digest,
+    space_projection,
+    step_evidence,
+    unshared_bytes,
+    verify_replays,
+    worker_evidence,
+)
 from mirage.cluster.campaign import (
     GROUPS,
     PHASES,
     CampaignConfig,
+    Item,
     manifest_rows,
     read_campaign,
 )
 from mirage.cluster.placement import evaluate_placement
+from mirage.cluster.resources import TIERS, TierPlan
 from mirage.cluster.timing import submission_times
 from mirage.contracts import digest
 from mirage.storage.journal import FileJournal, file_sha
@@ -65,7 +77,22 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
     unsupported = []
     censored = []
     gaps = {p: 0.0 for p in (*PHASES, "heartbeat")}
-    for item, _ in manifest_rows(root):
+    large_gaps = dict(gaps)
+    plan = config.tiers
+    replays = []
+    witness = (
+        next(
+            (
+                p
+                for p in plan.profiles
+                if p.tier == "large" and p.mutation_index is not None
+            ),
+            None,
+        )
+        if plan and stage == "capacity"
+        else None
+    )
+    for item, logical_node in manifest_rows(root):
         iid = item.item_id()
         folder = root / "items" / iid
         with FileJournal(folder, "pilot", readonly=True) as journal:
@@ -76,6 +103,8 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
             events = list(journal.events())
         status = json.loads((folder / "item.json").read_bytes())
         history = status.get("history", [])
+        if stage == "capacity" and status["status"] == "unsupported":
+            raise ValueError("unsupported large capacity witness")
         if status["status"] == "unsupported":
             env = json.loads(config.environments[item.torch_version].read_bytes())
             if env.get("availability", {}).get(item.api) is not False or status[
@@ -92,7 +121,11 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
             signatures[iid] = "unsupported"
             continue
         stopped = any(e["event"] == "external" for e in events)
-        if stopped and len({e.get("host") for e in history if e.get("host")}) > 1:
+        if stopped and (
+            cross_host(events)
+            if plan
+            else len({e.get("host") for e in history if e.get("host")}) > 1
+        ):
             cross_node.append(iid)
         censored.extend(
             {"item": iid, **e["summary"]} for e in events if e["event"] == "timeout"
@@ -114,16 +147,34 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
         ends.append(events[-1]["time"])
         info = status["resources"]
         total = info["device_bytes"] / 2**30
+        large = plan and plan.kind(item.api) == "large"
+        margin = plan.large_headroom_gib if plan and large else headroom
+        allocation = (
+            plan.large_limit_gib
+            if plan and large
+            else config.workers_per_gpu * config.gpu_memory_gib
+        )
+        observed = large_gaps if large else gaps
         if (
             info["device_peak_mib"] <= 0
             or info["pss_peak_kib"] <= 0
-            or info["device_peak_mib"] / 1024 + headroom > total
-            or config.workers_per_gpu * config.gpu_memory_gib + headroom > total
+            or info["device_peak_mib"] / 1024 + margin > total
+            or allocation + margin > total
+            or not worker_evidence(config, item, status, history)
         ):
             errors.append(f"unverified memory headroom for {iid}")
         for phase, seconds in status["phase_gaps"].items():
-            gaps[phase] = max(gaps[phase], seconds)
-        gaps["heartbeat"] = max(gaps["heartbeat"], status["heartbeat_gap"])
+            observed[phase] = max(observed[phase], seconds)
+        observed["heartbeat"] = max(observed["heartbeat"], status["heartbeat_gap"])
+        if stage == "capacity":
+            mutation_source = None
+            if (
+                witness
+                and item.api == witness.api
+                and witness.mutation_index is not None
+            ):
+                mutation_source = profiles[item.api][witness.mutation_index]["id"]
+            replays.extend(capacity_calls(item, events, mutation_source).values())
         selected = meta["selected"][item.api]
         case_starts = [e for e in events if e["event"] == "case_start"]
         source_ids = [
@@ -175,6 +226,8 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
             k: status[k]
             for k in ("counts", "times", "latency", "resources", "elapsed", "history")
         }
+        if plan:
+            details[iid].update(node=logical_node, finished=events[-1]["time"])
     timing = submission_times(root, binding)
     duration = timing["active_wall_seconds"]
     if duration is None:
@@ -185,7 +238,7 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
         for r in timing["submissions"]
     ):
         errors.append("incomplete submission window")
-    return _Measurement(
+    measured = _Measurement(
         config,
         meta,
         profiles,
@@ -208,10 +261,32 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
         },
     )
 
+    if plan:
+        measured.details["signature"] = measured.signature
+        zero = [key for key, s in samples.items() if s.get("n") == 0]
+        measured.details["zero_weight"] = {
+            "items": len(zero),
+            "startup_seconds": sum(
+                details[k]["history"][0]["startup_seconds"] for k in zero
+            ),
+            "elapsed_seconds": sum(details[k]["elapsed"] for k in zero),
+            "node_counts": [
+                sum(details[k]["node"] == n for k in zero) for n in range(config.nodes)
+            ],
+        }
+        measured.details["large_gaps"] = large_gaps
+        measured.details["ordinary_gaps"] = gaps
+        if stage == "capacity":
+            measured.details["required_replays"] = replays
+            measured.details["headroom_gib"] = plan.large_headroom_gib
+        errors.extend(step_evidence(config, stage, measured.details))
+    return measured
+
 
 def _identity(sample: _Measurement) -> dict[str, Any]:
     cfg = sample.config
     return {
+        **({"tier_digest": sample.meta["tier_digest"]} if cfg.tiers else {}),
         "policy": sample.meta["policy"],
         "corpus": sample.meta["corpus"],
         "environments": {
@@ -234,14 +309,139 @@ def _identity(sample: _Measurement) -> dict[str, Any]:
     }
 
 
-def _deadlines(verified: Sequence[_Measurement]) -> dict[str, Any]:
+def _deadlines(
+    verified: Sequence[_Measurement], *, large: bool = False
+) -> dict[str, Any]:
     """Carry forward only verified gaps, keeping each phase on its own clock."""
-    gaps = {p: max(m.gaps[p] for m in verified) for p in (*PHASES, "heartbeat")}
+    gaps = {
+        p: max((m.details["large_gaps"] if large else m.gaps)[p] for m in verified)
+        for p in (*PHASES, "heartbeat")
+    }
     return {
         "heartbeat_timeout_seconds": max(60.0, 3 * gaps["heartbeat"]),
         "progress_timeout_seconds": {p: max(600.0, 3 * gaps[p]) for p in PHASES},
         "observed_gaps": gaps,
     }
+
+
+def storage_witness(root: Path, report: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the completed full-input storage stage for the matched node campaign.
+
+    Return pre-sharing block counts and receipt digests. Reject an incomplete
+    matrix, a different policy or node, or a failed resource observation.
+    """
+    sample = _measure(root, "storage", report["headroom_gib"])
+    cfg = sample.config
+    node = report["node"]
+    if (
+        not cfg.tiers
+        or not cfg.pilot_evidence
+        or sample.errors
+        or sample.details["unsupported"]
+        or sample.details["censored_gaps"]
+        or cfg.workers_per_gpu != report["workers_per_gpu"]
+        or cfg.placement != report["placement"]
+        or any(
+            v != (None if k == "max_cases_per_api" else report[k])
+            for k, v in _identity(sample).items()
+        )
+    ):
+        raise ValueError(f"unverified storage pilot: {sample.errors[:3]}")
+    model = json.loads(cfg.pilot_evidence.read_bytes())
+    original = model["storage"]["measurements"]["ordinary"]
+    target = original["peak_item"]
+    api = Item.parse(target).api
+    rows = sample.profiles[api]
+    items = sample.details["items"]
+    if (
+        model["node"]["campaign"] != node["campaign"]
+        or model["node"]["signature"] != node["signature"]
+        or model["capacity"]["campaign"] != report["capacity"]["campaign"]
+        or sample.meta["selected"] != {api: list(range(len(rows)))}
+        or set(items) != {f"{group}/{api}" for group in GROUPS}
+    ):
+        raise ValueError("storage history does not match the node sample")
+    return {
+        "root": str(cfg.root),
+        "api": api,
+        "node_campaign": node["campaign"],
+        "model_sha256": file_sha(cfg.pilot_evidence),
+        "measurements_sha256": measurement_digest(model["storage"]["measurements"]),
+        "initial_item": target,
+        "initial_peak": original["projected_peak"],
+        "initial_required": model["storage"]["required"],
+        "campaign": sample.details["campaign"],
+        "signature": sample.signature,
+        "originals": len(rows),
+        "selected_ids": sample.meta["selected_ids"][api],
+        "submissions": sample.details["submissions"],
+        "items": {
+            iid: {
+                "originals": row["counts"]["originals"],
+                "bytes": unshared_bytes(root / "items" / iid),
+                "done": file_sha(root / "items" / iid / "DONE"),
+            }
+            for iid, row in items.items()
+        },
+    }
+
+
+def verify_storage_history(
+    plan: TierPlan,
+    report: Mapping[str, Any],
+    population: Mapping[str, Sequence[int]],
+) -> None:
+    """Recompute physical measurements at formal preparation before trusting a report.
+
+    Inspect both original frozen matrices even when the report contains no
+    supplement. Workers use only the resulting checksummed local evidence.
+    Raise ValueError on a changed history, measurement or insufficient capacity.
+    """
+    for stage in ("node", "capacity"):
+        section = report[stage]
+        root = Path(section["root"])
+        cfg = read_campaign(root)
+        meta = json.loads((root / "campaign.json").read_bytes())
+        if (
+            meta["stage"] != stage
+            or cfg.tiers != plan
+            or meta["corpus"] != report["corpus"]
+            or meta["population"] != population
+            or file_sha(root / "campaign.json") != section["campaign"]
+            or {v: file_sha(p) for v, p in cfg.environments.items()}
+            != report["environment_records"]
+        ):
+            raise ValueError("changed pilot storage campaign")
+        expected = set()
+        for item, _ in manifest_rows(root):
+            iid = item.item_id()
+            folder = root / "items" / iid
+            done = json.loads((folder / "DONE").read_bytes())
+            if file_sha(folder / "item.json") != done.get("summary"):
+                raise ValueError("changed storage item summary")
+            status = json.loads((folder / "item.json").read_bytes())
+            if status["campaign"] != section["campaign"] or status["item"] != iid:
+                raise ValueError("foreign storage item")
+            if status["status"] == "completed":
+                expected.add(iid)
+            elif stage == "capacity" or status["status"] != "unsupported":
+                raise ValueError("invalid storage item")
+        if expected != set(section["items"]):
+            raise ValueError("storage matrix differs from completed records")
+    budget = report["storage"]
+    proof = budget.get("supplement")
+    if proof is not None and storage_witness(Path(proof["root"]), report) != proof:
+        raise ValueError("storage diagnostic differs from its sealed history")
+    observed = space_projection(
+        plan,
+        population,
+        report["node"],
+        report["capacity"],
+        report["workers_per_gpu"],
+        supplement=proof,
+    )
+    if observed["measurements"] != budget["measurements"] or not observed["fits"]:
+        raise ValueError("changed physical measurements or insufficient space")
 
 
 def pilot_report(
@@ -251,7 +451,10 @@ def pilot_report(
     headroom_gib: float,
     *,
     functional: Path | None = None,
+    capacity: Path | None = None,
+    capacity_replays: Path | None = None,
     recovery: Path | None = None,
+    storage: Path | None = None,
     available_cpus: int | None = None,
 ) -> dict[str, Any]:
     """First choose W, then fit placement, finally validate the four-node repeat."""
@@ -279,7 +482,7 @@ def pilot_report(
         or available_cpus < control.config.threads_per_worker + 1
     ):
         raise ValueError("insufficient CPUs for the control and supervisor")
-    capacity = min(
+    device_capacity = min(
         (
             v["resources"]["device_bytes"] / 2**30
             for v in control.details["items"].values()
@@ -287,7 +490,7 @@ def pilot_report(
         default=0.0,
     )
     for count in (2, 4, 8):
-        if count * control.config.gpu_memory_gib + headroom_gib > capacity:
+        if count * control.config.gpu_memory_gib + headroom_gib > device_capacity:
             infeasible[str(count)] = "memory"
         elif (
             available_cpus is not None
@@ -309,7 +512,7 @@ def pilot_report(
         raise ValueError(f"control incomplete or unsafe: {control.errors[:3]}")
     winner = choose_workers(eligible)
     verified = [point for w, point in choices.items() if eligible[w][0]]
-    report = {
+    report: dict[str, Any] = {
         **base,
         "workers_per_gpu": winner,
         "headroom_gib": headroom_gib,
@@ -334,6 +537,37 @@ def pilot_report(
         report.update(functional=trial.details)
     else:
         missing.append("functional")
+    plan = control.config.tiers
+    if not plan and (capacity or capacity_replays or storage):
+        raise ValueError("single-policy sweep cannot consume tier evidence")
+    if storage is not None and node is None:
+        raise ValueError("storage diagnostic requires one-node evidence")
+    if plan:
+        if headroom_gib != plan.ordinary_headroom_gib:
+            raise ValueError("headroom differs from tier plan")
+        if not capacity:
+            missing.append("capacity")
+        else:
+            diagnostic = _measure(capacity, "capacity", headroom_gib)
+            if diagnostic.errors or _identity(diagnostic) != base:
+                raise ValueError(f"invalid capacity pilot: {diagnostic.errors[:3]}")
+            if not capacity_replays:
+                report["capacity"] = {
+                    **diagnostic.details,
+                    "verified": False,
+                    "replays": 0,
+                }
+                missing.append("capacity")
+            else:
+                report["capacity"] = verify_replays(
+                    diagnostic.details, capacity_replays
+                )
+                verified.append(diagnostic)
+                report["large_deadlines"] = _deadlines(verified, large=True)
+        if node and missing:
+            raise ValueError(
+                "mixed pilot requires complete sweep, functional and large capacity evidence"
+            )
     if node is None:
         missing.extend(("node", "four", "recovery"))
         if four or recovery:
@@ -357,6 +591,8 @@ def pilot_report(
         first.config.path_budget,
         first.config.gpus_per_node * winner,
         population=first.meta["population"],
+        large_apis=plan.large_apis if plan else None,
+        workers_per_gpu=winner,
     )
     report.update(
         model,
@@ -399,6 +635,9 @@ def pilot_report(
             or resumed.config.placement != report["placement"]
             or resumed.signature != first.signature
             or not resumed.details["cross_node"]
+            or plan
+            and {plan.kind(Item.parse(i).api) for i in resumed.details["cross_node"]}
+            != set(TIERS)
         ):
             raise ValueError(
                 "recovery must demonstrate a controlled stop and matching cross-node resumption"
@@ -406,6 +645,20 @@ def pilot_report(
         report.update(recovery=resumed.details)
     else:
         missing.append("recovery")
+    if plan:
+        report["large_deadlines"] = _deadlines(verified, large=True)
+        report["storage"] = space_projection(
+            plan,
+            first.meta["population"],
+            first.details,
+            report["capacity"],
+            winner,
+            supplement=storage_witness(storage, report)
+            if storage is not None
+            else None,
+        )
+        if not report["storage"]["fits"]:
+            missing.append("storage")
     report["accepted"] = not missing
     report.update(_deadlines(verified))
     return report

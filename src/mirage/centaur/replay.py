@@ -36,7 +36,7 @@ from mirage.mutation.state import replay_signature
 from mirage.oracle import RepresentationOracle
 from mirage.oracle.comparison import _forward, gradients
 from mirage.storage.journal import FileJournal, file_sha
-from mirage.storage.wire import pack
+from mirage.storage.wire import pack, sha
 
 
 def _evidence(r: DeviceExecutionResult) -> bytes:
@@ -55,7 +55,8 @@ def _evidence(r: DeviceExecutionResult) -> bytes:
             r.input_grads,
             r.return_code,
             r.exception_message,
-        )
+        ),
+        put=sha,
     )
 
 
@@ -70,7 +71,7 @@ def replay_case(journal: RunJournal, cid: str, source: TestCase) -> dict[str, An
         raise TypeError("invalid saved test case")
     if submitted.get("program") != program_identity(case):
         raise ValueError("replay program does not match the pinned Centaur callable")
-    if case_id(case) != cid or pack(original(case)) != pack(source):
+    if case_id(case) != cid or pack(original(case), put=sha) != pack(source, put=sha):
         raise ValueError("pinned input differs from the recorded source")
     saved = journal.load(("comparisons", cid, "co", "end"))
     observations = saved["observations"] if saved else ()
@@ -79,6 +80,11 @@ def replay_case(journal: RunJournal, cid: str, source: TestCase) -> dict[str, An
     ):
         raise ValueError("invalid device observations")
     entry = observations[0].rng.get("entry") if observations else None
+    # Compare typed snapshots with content-addressed bytes. Do not retain an
+    # entire prior GPU output while allocating fresh native results.
+    expected_oracle = pack(saved["oracle"], put=sha) if saved else None
+    prior = tuple(map(_evidence, observations))
+    del observations, saved
     attempt = None
     if isinstance(case, MutationCase):
         inputs = slots(materialize(source, case.device))
@@ -98,12 +104,10 @@ def replay_case(journal: RunJournal, cid: str, source: TestCase) -> dict[str, An
     log = CaseLog(case, None)
     actual = _co(log, entry=entry)
     differences = []
-    if saved:
-        if pack(actual.oracle_result) != pack(saved["oracle"]):
+    if expected_oracle is not None:
+        if pack(actual.oracle_result, put=sha) != expected_oracle:
             differences.append("Centaur classification or observations")
-        if tuple(map(_evidence, actual.executions)) != tuple(
-            map(_evidence, observations)
-        ):
+        if tuple(map(_evidence, actual.executions)) != prior:
             differences.append("device observations")
     outcomes = {}
     if isinstance(case, MutationCase) and ro:
@@ -154,7 +158,7 @@ def replay_case(journal: RunJournal, cid: str, source: TestCase) -> dict[str, An
         "status": "diverged"
         if differences
         else "matched"
-        if saved
+        if expected_oracle is not None
         else "no_completed_baseline",
         "co": actual.oracle_result[0],
         "ro": outcomes,
@@ -165,20 +169,25 @@ def replay_case(journal: RunJournal, cid: str, source: TestCase) -> dict[str, An
 
 def replay(root: Path, item: Item, cid: str) -> dict[str, Any]:
     """Verify runtime, input and campaign fingerprints. Never open the journal for writing."""
-    cfg = read_campaign(root)
+    cfg = read_campaign(root).for_api(item.api)
     env = json.loads(cfg.environments[item.torch_version].read_bytes())
     torch.set_num_threads(cfg.threads_per_worker)
     from mirage.cluster.scheduler import check_allocation
 
     device = verify_environment(env)
-    settings = json.loads(cfg.pilot_evidence.read_bytes()) if cfg.pilot_evidence else {}
+    margin = cfg.headroom(item.api)
+    if (
+        cfg.tiers
+        and torch.cuda.mem_get_info()[0] < (cfg.gpu_memory_gib + margin) * 2**30
+    ):
+        raise ValueError("insufficient GPU memory for replay")
     fraction = check_allocation(
         1,
         cfg.threads_per_worker,
         cfg.threads_per_worker + 1,
         cfg.gpu_memory_gib,
         device["bytes"] / 2**30,
-        settings.get("headroom_gib", 2.0),
+        margin,
     )
     torch.cuda.set_per_process_memory_fraction(fraction, 0)
     policy = SearchPolicy.from_mapping(json.loads(cfg.search_policy.read_bytes()))
@@ -207,4 +216,13 @@ def replay(root: Path, item: Item, cid: str) -> dict[str, Any]:
         table = json.loads(cfg.corpus_index.read_bytes())["apis"][api]
         i = next(row["index"] for row in table if row["id"] == source_id)
         source = next(frozen_cases(cfg.corpus_index, api, [i]))
-        return replay_case(journal, cid, source)
+        if cfg.tiers and (
+            summary.get("tier") != cfg.tiers.kind(api)
+            or summary.get("tier_digest") != cfg.tiers.fingerprint()
+        ):
+            raise ValueError("incompatible resource tier on replay")
+        return {
+            "campaign": file_sha(root / "campaign.json"),
+            "item": item.item_id(),
+            **replay_case(journal, cid, source),
+        }

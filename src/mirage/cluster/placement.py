@@ -7,6 +7,7 @@ import itertools
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from mirage.contracts import seed_for
@@ -117,15 +118,34 @@ def lpt(weights: Mapping[str, float], nodes: int) -> list[tuple[str, int]]:
     return order
 
 
+def tier_lpt(
+    weights: Mapping[str, float], nodes: int, large_apis: AbstractSet[str]
+) -> list[tuple[str, int]]:
+    """Balance each tier independently, keeping its deterministic LPT order."""
+    large = {}
+    ordinary = {}
+    for key, cost in weights.items():
+        (large if key.rsplit("/", 1)[-1] in large_apis else ordinary)[key] = cost
+    return lpt(large, nodes) + lpt(ordinary, nodes)
+
+
 def simulate(
-    queues: Sequence[Sequence[float]], slots: int
+    queues: Sequence[Sequence[float]],
+    slots: int,
+    *,
+    blocked: Sequence[float] | None = None,
+    workers_per_gpu: int = 1,
 ) -> tuple[float, float | None]:
     """Use (finish time, slot index) as the priority, retaining idle nodes."""
     if slots < 1 or not queues:
         raise ValueError("positive slot and node counts required")
     totals = []
-    for queue in queues:
-        free = [(0.0, i) for i in range(slots)]
+    for node, queue in enumerate(queues):
+        free = [
+            (blocked[node] if blocked and i < workers_per_gpu else 0.0, i)
+            for i in range(slots)
+        ]
+        heapq.heapify(free)
         for seconds in queue:
             if seconds < 0 or not math.isfinite(seconds):
                 raise ValueError("invalid measured time")
@@ -138,18 +158,38 @@ def simulate(
 
 
 def simulate_assignment(
-    weights: Mapping[str, float], durations: Mapping[str, float], nodes: int, slots: int
+    weights: Mapping[str, float],
+    durations: Mapping[str, float],
+    nodes: int,
+    slots: int,
+    *,
+    large_apis: AbstractSet[str] = frozenset(),
+    workers_per_gpu: int = 1,
 ) -> dict[str, Any]:
+    """Model one sequential large queue per node, then release its GPU to ordinary work."""
+    if not 1 <= workers_per_gpu <= slots or slots % workers_per_gpu:
+        raise ValueError("invalid GPU worker count")
     queues: list[list[float]] = [[] for _ in range(nodes)]
-    for name, node in lpt(weights, nodes):
-        queues[node].append(durations[name])
-    makespan, imbalance = simulate(queues, slots)
+    blocked = [0.0] * nodes
+    for name, node in tier_lpt(weights, nodes, large_apis):
+        seconds = durations[name]
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("invalid measured time")
+        if name.rsplit("/", 1)[-1] in large_apis:
+            blocked[node] += seconds
+        else:
+            queues[node].append(seconds)
+    makespan, imbalance = simulate(
+        queues, slots, blocked=blocked, workers_per_gpu=workers_per_gpu
+    )
+    occupied = sum(durations.values()) + (workers_per_gpu - 1) * sum(blocked)
     return {
         "makespan": makespan,
         "imbalance": imbalance,
         "lower_bound": max(
             max(durations.values(), default=0),
-            sum(durations.values()) / (nodes * slots),
+            occupied / (nodes * slots),
+            sum(blocked) / nodes,
         ),
     }
 
@@ -166,8 +206,21 @@ def evaluate_placement(
     slots: int,
     *,
     population: Mapping[str, Sequence[int]] | None = None,
+    large_apis: AbstractSet[str] | None = None,
+    workers_per_gpu: int = 1,
 ) -> dict[str, Any]:
     """LOO by API across builds. A failed fit selects B1 for the entire campaign."""
+    if large_apis is not None:
+        return _evaluate_tiers(
+            samples,
+            profiles,
+            groups,
+            path_budget,
+            slots,
+            population,
+            large_apis,
+            workers_per_gpu,
+        )
     by_group: dict[str, dict[str, Mapping[str, Any]]] = defaultdict(dict)
     counts = population or {
         a: (len(cases), sum(row["primaries"] for row in cases))
@@ -263,6 +316,80 @@ def evaluate_placement(
         "training": samples,
         "residuals": residuals,
         "outside_sample": outliers,
+        "errors": errors,
+        "held_out": {"B1": first, "B2": second, "predictions": b2},
+    }
+
+
+def _evaluate_tiers(
+    samples: Mapping[str, Mapping[str, Any]],
+    profiles: Profiles,
+    groups: Sequence[str],
+    path_budget: int,
+    slots: int,
+    population: Mapping[str, Sequence[int]] | None,
+    large_apis: AbstractSet[str],
+    workers_per_gpu: int,
+) -> dict[str, Any]:
+    """Fit by tier, but make exactly one placement choice on the joint held-out run."""
+    fits = {}
+    errors = []
+    actual = {}
+    b1 = {}
+    b2 = {}
+    for kind in ("large", "ordinary"):
+        names = {a for a in profiles if (a in large_apis) == (kind == "large")}
+        observations = {
+            i: s
+            for i, s in samples.items()
+            if (i.rsplit("/", 1)[1] in large_apis) == (kind == "large")
+        }
+        fit = evaluate_placement(
+            observations,
+            {a: profiles[a] for a in names},
+            groups,
+            path_budget,
+            1 if kind == "large" else slots,
+            population={
+                a: counts
+                for a, counts in population.items()
+                if (a in large_apis) == (kind == "large")
+            }
+            if population
+            else None,
+        )
+        fits[kind] = fit
+        errors.extend(f"{kind}: {e}" for e in fit["errors"])
+        b2.update(fit["held_out"]["predictions"])
+        for item, s in observations.items():
+            if s.get("completed") and s.get("seconds") is not None:
+                actual[item] = s["seconds"]
+                b1[item] = weights_count(
+                    item.split("/")[1] == "centaur", s["n"], s["m"], path_budget
+                )
+
+    def predict(weights: Mapping[str, float]) -> dict[str, Any]:
+        return simulate_assignment(
+            weights,
+            actual,
+            4,
+            slots,
+            large_apis=large_apis,
+            workers_per_gpu=workers_per_gpu,
+        )
+
+    first = predict(b1)
+    second = predict(b2) if not errors else None
+    use_model = (
+        second is not None
+        and second["makespan"] < first["makespan"]
+        and second["imbalance"] is not None
+        and first["imbalance"] is not None
+        and second["imbalance"] <= first["imbalance"]
+    )
+    return {
+        "placement": "B2" if use_model else "B1",
+        "tiers": fits,
         "errors": errors,
         "held_out": {"B1": first, "B2": second, "predictions": b2},
     }

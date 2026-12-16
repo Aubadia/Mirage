@@ -8,6 +8,7 @@ import json
 import math
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,12 +30,14 @@ from mirage.cluster.campaign import (
     read_campaign,
 )
 from mirage.cluster.provenance import PACKAGE, verify_sources
+from mirage.cluster.resources import enough_space
 from mirage.cluster.timing import submission
 from mirage.storage.buffers import coalesce
 from mirage.storage.journal import (
     FileJournal,
     ItemFinalized,
     Key,
+    atomic_json,
     atomic_write,
     file_sha,
 )
@@ -412,7 +415,7 @@ def supervise(config: CampaignConfig, item: Item) -> None:
         except BlockingIOError:
             return
         try:
-            _supervise(config, item, directory)
+            _supervise(config.for_api(item.api), item, directory)
         except ItemFinalized:
             # The previous child may have completed after the check but
             # before releasing its lease. Validate that exact binding and DONE.
@@ -420,8 +423,10 @@ def supervise(config: CampaignConfig, item: Item) -> None:
                 raise
 
 
-def _serve_slot(config: CampaignConfig, queue: Path, gpu: int, slot: int) -> None:
-    label = f"{gpu:04}-{slot:04}"
+def _serve_slot(
+    config: CampaignConfig, queue: Path, gpu: int, slot: int, *, large: bool = False
+) -> None:
+    label = f"{gpu:04}-{slot:04}" + (".large" if large else "")
     request = queue / f"{label}.ready"
     answer = queue / f"{label}.task"
     while not _STOP.is_set() and not (queue / "STOP").exists():
@@ -433,7 +438,10 @@ def _serve_slot(config: CampaignConfig, queue: Path, gpu: int, slot: int) -> Non
         answer.unlink()
         if not job or _STOP.is_set() or (queue / "STOP").exists():
             return
-        supervise(config, Item.parse(job))
+        item = Item.parse(job)
+        if config.tiers and (config.tiers.kind(item.api) == "large") != large:
+            raise ValueError("item dispatched to the wrong tier")
+        supervise(config, item)
 
 
 def gpu_step(root: Path, queue: Path, gpu: int) -> None:
@@ -452,7 +460,8 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
         raise ValueError(
             "expected one visible Slurm GPU and the manifest CPU allocation"
         )
-    if config.pilot:
+
+    def check_memory(*, large: bool = False) -> int:
         # Device capacity alone can hide resident allocations on a newly
         # assigned GPU. Check once before any of this step's workers starts.
         query = [
@@ -473,30 +482,67 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
                 free = subprocess.check_output(
                     [*query, "-i", physical], text=True, timeout=15
                 ).splitlines()
+        plan = config.tiers
         margin = (
-            json.loads(config.pilot_evidence.read_bytes())["headroom_gib"]
+            (plan.large_headroom_gib if large else plan.ordinary_headroom_gib)
+            if plan
+            else json.loads(config.pilot_evidence.read_bytes())["headroom_gib"]
             if config.pilot_evidence
             else max(
                 json.loads(p.read_bytes()).get("headroom_gib", 2.0)
                 for p in config.environments.values()
             )
         )
-        required = 1024 * (config.workers_per_gpu * config.gpu_memory_gib + margin)
+        amount = (
+            plan.large_limit_gib
+            if plan and large
+            else config.workers_per_gpu * config.gpu_memory_gib
+        )
+        required = 1024 * (amount + margin)
         if len(free) != 1 or int(free[0]) < required:
             raise ValueError("insufficient free GPU memory or unverifiable headroom")
+        return int(free[0])
+
+    # An empty reply ends the large lane only after its last child, item lease,
+    # and post-completion deduplication have all finished.
+    exclusive = bool(config.tiers and gpu == 0 and (queue / "LARGE").exists())
     with ThreadPoolExecutor(max_workers=config.workers_per_gpu) as executor:
-        futures = [
-            executor.submit(_serve_slot, config, queue, gpu, i)
-            for i in range(config.workers_per_gpu)
-        ]
-        try:
-            pending = set(futures)
+
+        def serve(*, large: bool = False) -> None:
+            if large:
+                pending = {
+                    executor.submit(_serve_slot, config, queue, gpu, 0, large=True)
+                }
+            else:
+                pending = {
+                    executor.submit(_serve_slot, config, queue, gpu, i)
+                    for i in range(config.workers_per_gpu)
+                }
             while pending:
                 if (queue / "STOP").exists():
                     _STOP.set()
                 done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
                 for task in done:
                     task.result()
+
+        try:
+            if exclusive:
+                check_memory(large=True)
+                serve(large=True)
+                if _STOP.is_set() or (queue / "STOP").exists():
+                    return
+            if config.pilot or config.tiers:
+                free = check_memory()
+                if exclusive:
+                    atomic_json(
+                        queue / "transition.json",
+                        {
+                            "step": os.getenv("SLURM_STEP_ID"),
+                            "free_mib": free,
+                            "at": time.time(),
+                        },
+                    )
+            serve()
         finally:
             _STOP.set()
 
@@ -506,7 +552,21 @@ def srun_command(config: CampaignConfig, queue: Path, gpu: int) -> list[str]:
     cpus = config.workers_per_gpu * config.threads_per_worker + 1
     memory = []
     node_mib = int(os.environ.get("SLURM_MEM_PER_NODE", "0"))
-    if node_mib > 0:
+    if config.tiers:
+        plan = config.tiers
+        mixed = config.gpus_per_node == 4
+        designated = gpu == 0 and (mixed or (queue / "LARGE").exists())
+        share = 1024 * (plan.large_host_gib if designated else plan.ordinary_host_gib)
+        minimum = (
+            1024
+            * (plan.large_host_gib + 3 * plan.ordinary_host_gib + plan.reserve_host_gib)
+            if mixed
+            else share
+        )
+        if node_mib < minimum:
+            raise ValueError("insufficient host memory for the frozen tier plan")
+        memory = [f"--mem={share}M"]
+    elif node_mib > 0:
         # Slurm interprets --mem=0 as all memory, never round a share down to zero.
         share = node_mib // config.gpus_per_node
         if not share:
@@ -547,6 +607,8 @@ def launch_node(root: Path) -> None:
     cpus = config.gpus_per_node * (
         config.workers_per_gpu * config.threads_per_worker + 1
     )
+    if config.tiers and config.gpus_per_node == 4:
+        cpus = max(cpus, 40)
     if (
         int(os.getenv("SLURM_CPUS_ON_NODE", "0")) < cpus
         or int(os.getenv("SLURM_GPUS_ON_NODE", "0")) < config.gpus_per_node
@@ -568,12 +630,33 @@ def launch_node(root: Path) -> None:
 
 
 def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) -> None:
+    def reserve() -> bool:
+        if config.tiers:
+            free = shutil.disk_usage(config.root).free
+            if not enough_space(config, free):
+                stats["low_space_bytes"] = free
+                _STOP.set()
+                return False
+        return True
+
+    if not reserve():
+        return
+    large = deque()
+    if config.tiers:
+        large = deque(
+            i for i in jobs if config.tiers.kind(Item.parse(i).api) == "large"
+        )
+        jobs = deque(
+            i for i in jobs if config.tiers.kind(Item.parse(i).api) == "ordinary"
+        )
     launch = time.monotonic()
     released = None
     with tempfile.TemporaryDirectory(
         dir=os.getenv("SLURM_TMPDIR"), prefix="mirage-queue-"
     ) as tmp:
         queue = Path(tmp)
+        if large:
+            atomic_write(queue / "LARGE", b"1")
         steps = []
         try:
             for gpu in range(config.gpus_per_node):
@@ -591,8 +674,15 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
                     # The srun client and a container wrapper are not the worker.
                     # Use the shared per-node queue to signal all of its slot owners.
                     atomic_write(queue / "STOP", b"stop")
-                for request in sorted(queue.glob("*.ready")):
-                    name = jobs.popleft() if jobs and not _STOP.is_set() else ""
+                requests = sorted(queue.glob("*.ready"))
+                if requests and not _STOP.is_set():
+                    reserve()
+                for request in requests:
+                    exclusive = request.name.endswith(".large.ready")
+                    if exclusive and request.name != "0000-0000.large.ready":
+                        raise ValueError("unexpected large GPU request")
+                    pending = large if exclusive else jobs
+                    name = pending.popleft() if pending and not _STOP.is_set() else ""
                     request.unlink()
                     if name and stats["launcher_seconds"] is None:
                         stats["launcher_seconds"] = time.monotonic() - launch
@@ -600,11 +690,17 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
                         released = time.monotonic()
                     atomic_write(request.with_suffix(".task"), name.encode())
                 time.sleep(0.05)
+            if (queue / "transition.json").exists():
+                stats["transition"] = json.loads(
+                    (queue / "transition.json").read_bytes()
+                )
             if any(p.wait() for p in steps):
                 raise RuntimeError("GPU step terminated abnormally")
         finally:
             for step in steps:
                 if step.poll() is None:
                     _stop_process(step)
+    if config.tiers and (jobs or large) and not _STOP.is_set():
+        raise RuntimeError("GPU steps exited with undispatched work")
     if released is not None and not jobs and not _STOP.is_set():
         stats["shutdown_seconds"] = time.monotonic() - released

@@ -17,13 +17,14 @@ from typing import Any, Literal, cast, get_args
 from mirage.centaur import CENTAUR_REVISION
 from mirage.centaur.corpus import artifact, read_apis, validate_api
 from mirage.cluster.placement import (
-    lpt,
     pilot_apis,
     simulate_assignment,
     strata,
+    tier_lpt,
     weights_count,
 )
 from mirage.cluster.provenance import verify_sources
+from mirage.cluster.resources import GIB, TIERS, TierPlan, storage_check, writer_peak
 from mirage.contracts import TORCH_VERSIONS as VERSIONS
 from mirage.contracts import MutationConfig, TorchVersion, canonical, digest, seed_for
 from mirage.mutation.policy import SearchPolicy, positive, validate_config
@@ -40,7 +41,15 @@ ProgressPhase = Literal[
 ]
 PHASES: tuple[ProgressPhase, ...] = get_args(ProgressPhase)
 CAMPAIGN_SCHEMA = "mirage-campaign-v1"
-PILOT_STAGES = ("functional", "sweep", "node", "four", "recovery")
+PILOT_STAGES = (
+    "capacity",
+    "functional",
+    "sweep",
+    "node",
+    "storage",
+    "four",
+    "recovery",
+)
 MEASURED_SETTINGS = (
     "workers_per_gpu",
     "gpu_memory_gib",
@@ -106,8 +115,13 @@ class CampaignConfig:
     paths_per_target: int | None = None
     threads_per_worker: int = 1
     max_restarts: int = 10
+    tiers: TierPlan | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.tiers, Mapping):
+            object.__setattr__(self, "tiers", TierPlan.resolve(self.tiers))
+        if self.tiers is not None and not isinstance(self.tiers, TierPlan):
+            raise ValueError("invalid tier settings")
         for name in ("environments", "progress_timeout_seconds"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         object.__setattr__(self, "versions", tuple(self.versions))
@@ -116,6 +130,39 @@ class CampaignConfig:
     @property
     def root(self) -> Path:
         return self.output_root / self.name
+
+    def for_api(self, api: str) -> CampaignConfig:
+        """Return the frozen per-process policy without changing item or RNG identity."""
+        plan = self.tiers
+        if plan is None or plan.kind(api) == "ordinary":
+            return self
+        deadlines = {}
+        if self.pilot_evidence:
+            measured = _read(self.pilot_evidence)["large_deadlines"]
+            deadlines = {
+                key: measured[key]
+                for key in ("progress_timeout_seconds", "heartbeat_timeout_seconds")
+            }
+        return replace(
+            self,
+            workers_per_gpu=plan.large_workers,
+            gpu_memory_gib=plan.large_limit_gib,
+            **deadlines,
+        )
+
+    def headroom(self, api: str, default: float = 2.0) -> float:
+        """Use the premeasured margin corresponding to the effective worker policy."""
+        if self.tiers:
+            return (
+                self.tiers.large_headroom_gib
+                if self.tiers.kind(api) == "large"
+                else self.tiers.ordinary_headroom_gib
+            )
+        return (
+            _read(self.pilot_evidence)["headroom_gib"]
+            if self.pilot_evidence
+            else default
+        )
 
     def mutation_config(self, name: str) -> MutationConfig:
         base = CONFIGURATIONS[name]
@@ -137,6 +184,8 @@ class CampaignConfig:
         result = {}
         for f in fields(self):
             value = getattr(self, f.name)
+            if isinstance(value, TierPlan):
+                value = asdict(value)
             if isinstance(value, Mapping):
                 value = {
                     k: str(v) if isinstance(v, Path) else v for k, v in value.items()
@@ -205,7 +254,7 @@ def select_cases(api: str, corpus_size: int, config: CampaignConfig) -> list[int
     return sorted(indices[:cap])
 
 
-def _validate(config: CampaignConfig) -> None:
+def _validate(config: CampaignConfig, stage: str | None = None) -> None:
     if (
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", config.name)
         or not config.output_root.is_absolute()
@@ -268,6 +317,18 @@ def _validate(config: CampaignConfig) -> None:
         and not config.pilot_evidence
     ):
         raise ValueError("B2 requires validated pilot weights")
+    if config.tiers and (
+        config.sampling_seed != 0
+        or config.pilot
+        and config.max_cases_per_api != (None if stage == "storage" else 2)
+        or config.gpu_memory_gib != config.tiers.ordinary_limit_gib
+        or config.workers_per_gpu not in (1, 2, 4, 8)
+        or config.threads_per_worker != 1
+        or config.heartbeat_interval_seconds != 5
+        or not config.pilot
+        and (config.nodes, config.gpus_per_node) != (4, 4)
+    ):
+        raise ValueError("invalid tiered execution settings")
     select_cases("", 0, config)
     for name in CONFIGURATIONS:
         config.mutation_config(name)
@@ -311,12 +372,18 @@ class _Inputs:
 
 
 def _selection(
-    config: CampaignConfig, profiles: Mapping[str, Any]
+    config: CampaignConfig, profiles: Mapping[str, Any], stage: str | None = None
 ) -> tuple[dict[str, list[int]], dict[str, list[str]]]:
     """Bind each API to its ordered source indices and immutable corpus IDs."""
-    selected = {
-        api: select_cases(api, len(rows), config) for api, rows in profiles.items()
-    }
+    selected = (
+        config.tiers.capacity_indices()
+        if config.tiers and stage == "capacity"
+        else {
+            api: select_cases(api, len(rows), config) for api, rows in profiles.items()
+        }
+    )
+    if selected.keys() != profiles.keys():
+        raise ValueError("incompatible selected population")
     return selected, {
         api: [profiles[api][i]["id"] for i in indices]
         for api, indices in selected.items()
@@ -336,6 +403,10 @@ def _profiles(
         raise ValueError("corpus index metadata checksum mismatch")
     if not config.pilot and set(names) != set(table).difference(config.excluded_apis):
         raise ValueError("formal API list must cover the included corpus")
+    if config.tiers:
+        config.tiers.verify(table, complete=preparing or not config.pilot)
+        if set(names) != set(table):
+            raise ValueError("tier population must cover every included API")
     profiles = {}
     for api in names:
         if api not in table:
@@ -416,6 +487,228 @@ def _environments(
     return records, envs
 
 
+def _storage_target(plan: TierPlan, evidence: Mapping[str, Any]) -> str:
+    """Choose the peak API from a failing, unrefined one-node report only."""
+    data = evidence.get("storage", {})
+    if (
+        not evidence.get("node")
+        or "storage" not in evidence.get("missing_checks", ())
+        or data.get("fits") is not False
+        or "supplement" in data
+    ):
+        raise ValueError("storage pilot requires the failed one-node projection")
+    ordinary = data["measurements"]["ordinary"]
+    api = Item.parse(ordinary["peak_item"]).api
+    writers = ordinary["writers"]
+    group = {f"{name}/{api}" for name in GROUPS}
+    if plan.kind(api) != "ordinary" or not group <= writers.keys():
+        raise ValueError("missing ordinary matrix for storage pilot")
+    # A full measurement cannot make the sample's actual footprint disappear.
+    # Refuse a diagnostic if even that floor still cannot resolve the failure.
+    _, floor = writer_peak(writers, {i: writers[i]["measured"] for i in group})
+    if not storage_check(
+        plan,
+        data["free_bytes"],
+        ordinary_peak=floor,
+        large_peak=data["large_peak"],
+        retained=data["retained"],
+        workers=evidence["workers_per_gpu"],
+    )["fits"]:
+        raise ValueError("single-API storage diagnostic cannot cover the shortfall")
+    return api
+
+
+def _check_storage(plan: TierPlan, evidence: Mapping[str, Any]) -> None:
+    """Derive the writer maximum and the whole admission budget from item evidence."""
+    data = evidence["storage"]
+    measurements = data.get("measurements", {})
+    if set(measurements) != set(TIERS) or not evidence.get("node"):
+        raise ValueError("incomplete storage measurements")
+    ordinary = measurements["ordinary"]
+    writers = ordinary.get("writers", {})
+    expected = {
+        i
+        for i in evidence["node"]["items"]
+        if plan.kind(Item.parse(i).api) == "ordinary"
+    }
+    if not writers or set(writers) != expected:
+        raise ValueError("storage estimates differ from measured ordinary items")
+    sizes = {}
+    if "supplement" in data:
+        proof = data["supplement"]
+        initial, peak = writer_peak(writers)
+        api = Item.parse(initial).api
+        if (
+            not isinstance(proof, dict)
+            or proof.get("api") != api
+            or proof.get("node_campaign") != evidence["node"]["campaign"]
+            or proof.get("initial_peak") != peak
+            or proof.get("initial_item") != initial
+            or proof.get("campaign") == proof.get("node_campaign")
+            or set(proof.get("items", {})) != {f"{name}/{api}" for name in GROUPS}
+            or not proof.get("signature")
+            or not proof.get("model_sha256")
+            or not proof.get("campaign")
+            or not proof.get("root")
+            or not positive(proof.get("originals"))
+        ):
+            raise ValueError("invalid full-input storage evidence")
+        for iid, item in proof["items"].items():
+            if not item.get("done") or item.get("originals") != proof["originals"]:
+                raise ValueError("invalid storage item evidence")
+            sizes[iid] = item.get("bytes")
+    item_id, size = writer_peak(writers, sizes)
+    if (
+        ordinary.get("peak_item") != item_id
+        or ordinary.get("projected_peak") != size
+        or any(
+            measurements[k].get("projected_peak") != data.get(k + "_peak")
+            for k in TIERS
+        )
+        or sum(measurements[k].get("retained", 0) for k in TIERS)
+        != data.get("retained")
+    ):
+        raise ValueError("inconsistent storage projection")
+    check = storage_check(
+        plan,
+        data["free_bytes"],
+        ordinary_peak=size,
+        large_peak=data["large_peak"],
+        retained=data["retained"],
+        workers=evidence["workers_per_gpu"],
+    )
+    if any(data.get(k) != v for k, v in check.items()):
+        raise ValueError("storage evidence mismatch")
+
+
+def _tier_evidence(config: CampaignConfig, evidence: Mapping[str, Any]) -> None:
+    """Prevent admission with an unverified policy, incomplete replay or missing capacity."""
+    plan = config.tiers
+    if evidence.get("tier_digest") != (plan.fingerprint() if plan else None):
+        raise ValueError("pilot resource tier mismatch")
+    if not plan:
+        if any(
+            k in evidence
+            for k in ("tier_digest", "capacity", "large_deadlines", "tiers", "storage")
+        ):
+            raise ValueError("cannot remove a pilot tier plan")
+        return
+    for stage in ("functional", "capacity", "node", "four", "recovery"):
+        if (
+            config.pilot
+            and stage not in evidence
+            and stage in ("node", "four", "recovery")
+        ):
+            continue
+        section = evidence.get(stage, {})
+        if (
+            not all(section.get(key) for key in ("items", "submissions", "campaign"))
+            or section.get("errors") != []
+        ):
+            raise ValueError(f"incomplete {stage} measurement")
+        if any(
+            s.get("campaign") != section["campaign"] for s in section["submissions"]
+        ):
+            raise ValueError(f"unbound {stage} submission")
+    cap = evidence.get("capacity", {})
+    required = cap.get("required_replays", [])
+    receipts = cap.get("replay_sha256", {})
+    count = len(VERSIONS) * (1 + sum(map(len, plan.capacity_indices().values())))
+    if (
+        len(required) != count
+        or len(receipts) != count
+        or cap.get("replays") != count
+        or len({(r.get("item"), r.get("case_id")) for r in required}) != count
+        or any(not re.fullmatch("[0-9a-f]{64}", v) for v in receipts.values())
+        or {Item.parse(r["item"]).torch_version for r in required if r.get("ro")}
+        != set(VERSIONS)
+    ):
+        raise ValueError("incomplete replay measurements")
+    sweeps = evidence.get("sweeps", {})
+    scores = evidence.get("concurrency", {})
+    if (
+        not sweeps
+        or "1" not in scores
+        or not scores["1"][0]
+        or set(scores) != set(sweeps)
+    ):
+        raise ValueError("incomplete control evidence")
+    eligible = []
+    for w, score in scores.items():
+        point = sweeps[w]
+        if (
+            not point.get("items")
+            or not point.get("campaign")
+            or not point.get("submissions")
+        ):
+            raise ValueError("missing sweep history")
+        if score[0]:
+            if (
+                point.get("errors") != []
+                or point.get("signature") != sweeps["1"].get("signature")
+                or not math.isfinite(score[1])
+                or score[1] <= 0
+                or point["elapsed"] <= 0
+                or score[1] != point["completed_cases"] / point["elapsed"]
+            ):
+                raise ValueError("unverified eligible sweep")
+            eligible.append((score[1], -int(w)))
+    if not eligible or -max(eligible)[1] != config.workers_per_gpu:
+        raise ValueError("worker count differs from measured winner")
+    if (
+        not evidence.get("functional")
+        or evidence["functional"].get("errors") != []
+        or not evidence["functional"].get("signature")
+        or evidence["functional"]["signature"] != sweeps["1"].get("signature")
+    ):
+        raise ValueError("unverified functional control")
+    deadlines = evidence.get("large_deadlines", {})
+    if (
+        not cap.get("verified")
+        or cap.get("errors") != []
+        or not cap.get("campaign")
+        or evidence.get("headroom_gib") != plan.ordinary_headroom_gib
+        or cap.get("headroom_gib") != plan.large_headroom_gib
+        or evidence.get("max_cases_per_api") != 2
+        or evidence.get("sampling_seed") != 0
+        or not evidence.get("functional")
+        or not evidence.get("sweeps")
+        or set(evidence.get("missing_checks", []))
+        - {"node", "four", "recovery", "storage"}
+    ):
+        raise ValueError("unverified controls or capacity evidence")
+    for record in (evidence, deadlines):
+        gaps = record.get("observed_gaps", {})
+        if (
+            set(gaps) != {*PHASES, "heartbeat"}
+            or any(
+                type(x) not in (int, float) or not math.isfinite(x) or x < 0
+                for x in gaps.values()
+            )
+            or record.get("heartbeat_timeout_seconds") != max(60, 3 * gaps["heartbeat"])
+            or record.get("progress_timeout_seconds")
+            != {p: max(600, 3 * gaps[p]) for p in PHASES}
+        ):
+            raise ValueError("missing or incompatible per-tier timeouts")
+    if "storage" in evidence:
+        _check_storage(plan, evidence)
+    if config.pilot:
+        return
+    if any(
+        not evidence.get(stage, {}).get("transitions")
+        or evidence[stage].get("errors") != []
+        or not evidence[stage].get("signature")
+        or evidence[stage]["signature"] != evidence["node"]["signature"]
+        for stage in ("node", "four", "recovery")
+    ):
+        raise ValueError("missing or divergent mixed-stage evidence")
+    if not evidence.get("storage", {}).get("fits") or {
+        plan.kind(Item.parse(i).api)
+        for i in evidence.get("recovery", {}).get("cross_node", [])
+    } != set(TIERS):
+        raise ValueError("unverified tiered recovery or physical space")
+
+
 def _validate_resources(
     config: CampaignConfig,
     stage: str | None,
@@ -423,9 +716,21 @@ def _validate_resources(
     envs: Mapping[TorchVersion, dict[str, Any]],
 ) -> None:
     """Validate a measured decision at its pilot stage or for formal admission."""
+    _tier_evidence(config, evidence)
+    if config.tiers:
+        cpus = evidence.get("available_cpus") or 10
+        total = min(env["bytes"] / GIB for env in envs.values())
+        feasible = {
+            str(w)
+            for w in (1, 2, 4, 8)
+            if w + 1 <= cpus
+            and w * config.gpu_memory_gib + config.tiers.ordinary_headroom_gib <= total
+        }
+        if not feasible <= evidence["sweeps"].keys():
+            raise ValueError("missing feasible concurrency point")
     measured = measured_settings(evidence)
     try:
-        _validate(replace(config, **measured))
+        _validate(replace(config, **measured), stage)
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid measured pilot evidence") from exc
     if stage in ("four", "recovery") and (
@@ -433,6 +738,18 @@ def _validate_resources(
         or config.gpus_per_node != measured.get("gpus_per_node")
     ):
         raise ValueError("requires matching one-node pilot evidence")
+    if stage == "storage" and any(
+        getattr(config, key) != evidence.get(key)
+        for key in (
+            *MEASURED_SETTINGS,
+            "seed",
+            "path_budget",
+            "parameter_budget",
+            "paths_per_target",
+            "max_length",
+        )
+    ):
+        raise ValueError("storage pilot differs from the measured policy")
     if stage in ("node", "four", "recovery") and (
         config.workers_per_gpu != measured["workers_per_gpu"]
     ):
@@ -472,7 +789,7 @@ def _inputs(
     A frozen index is already checksummed. Isolated workers can read its common
     metadata, but can only verify the actual payloads of their own API on load.
     """
-    _validate(config)
+    _validate(config, stage)
     _validate_stage(config, stage)
     names = read_apis(config.api_list, config.excluded_apis)
     if not names:
@@ -480,6 +797,10 @@ def _inputs(
     index = _read(config.corpus_index)
     preparing = frozen is None
     profiles = _profiles(config, names, index, preparing=preparing)
+    if frozen is not None and frozen.get("tier_digest") != (
+        config.tiers.fingerprint() if config.tiers else None
+    ):
+        raise ValueError("missing or changed frozen tier plan")
     raw_policy = _read(config.search_policy)
     policy = SearchPolicy.from_mapping(raw_policy)
     if frozen is not None:
@@ -487,7 +808,7 @@ def _inputs(
             raise ValueError("incomplete frozen search policy")
         if policy.fingerprint() != frozen.get("policy"):
             raise ValueError("frozen search policy mismatch")
-        indices, ids = _selection(config, profiles)
+        indices, ids = _selection(config, profiles, stage)
         if (
             set(profiles) != set(index["apis"])
             or frozen.get("selected") != indices
@@ -496,12 +817,37 @@ def _inputs(
         ):
             raise ValueError("frozen selection differs from the corpus index")
     records, envs = _environments(config, names, index, preparing=preparing)
+    if config.tiers:
+        plan = config.tiers
+        need = max(
+            plan.large_limit_gib + plan.large_headroom_gib,
+            config.workers_per_gpu * plan.ordinary_limit_gib
+            + plan.ordinary_headroom_gib,
+        )
+        if any(env.get("bytes", 0) < need * GIB for env in envs.values()):
+            raise ValueError("insufficient device capacity for tier plan")
     evidence = {}
     pilot_record = None
     if config.pilot_evidence:
         pilot_record = config.pilot_evidence.read_bytes()
         evidence = _read(config.pilot_evidence, pilot_record)
         _validate_resources(config, stage, evidence, envs)
+        if stage == "storage" and config.tiers:
+            api = _storage_target(config.tiers, evidence)
+            if (
+                api not in profiles
+                or len(profiles[api]) <= 2
+                or (not preparing and names != [api])
+            ):
+                raise ValueError("invalid full-input storage selection")
+        if (
+            preparing
+            and config.tiers
+            and not config.pilot
+            and shutil.disk_usage(config.corpus_index.parent).free
+            < evidence["storage"]["required"]
+        ):
+            raise ValueError("insufficient remaining storage at formal freeze")
         # Stage indices contain a subset of the population used by the pilot.
         corpus = (
             corpus_fingerprint(index["apis"]) if frozen is None else frozen["corpus"]
@@ -516,6 +862,17 @@ def _inputs(
             or evidence.get("corpus") != corpus
         ):
             raise ValueError("incompatible pilot evidence")
+        if preparing and not config.pilot and config.tiers:
+            from mirage.cluster.pilot import verify_storage_history
+
+            verify_storage_history(
+                config.tiers,
+                evidence,
+                {
+                    api: [len(rows), sum(row["primaries"] for row in rows)]
+                    for api, rows in profiles.items()
+                },
+            )
     return _Inputs(profiles, evidence, policy, index, records, pilot_record)
 
 
@@ -538,6 +895,8 @@ def _weight(
 ) -> float:
     if config.placement == "B1":
         return weights_count(item.configuration == "centaur", n, m, config.path_budget)
+    if config.tiers:
+        evidence = evidence.get("tiers", {}).get(config.tiers.kind(item.api), {})
     fit = evidence.get("coefficients", {}).get(
         f"{item.torch_version}/{item.configuration}"
     )
@@ -557,6 +916,7 @@ def _assign(
     profiles: dict[str, Any],
     evidence: dict[str, Any],
     selected: Mapping[str, list[int]],
+    stage: str | None = None,
 ) -> tuple[list[tuple[str, int]], dict[str, float]]:
     weights = {}
     for api, indices in selected.items():
@@ -564,10 +924,12 @@ def _assign(
         n = len(indices)
         m = sum(profiles[api][i]["primaries"] for i in indices)
         for version in VERSIONS:
-            for strategy in CONFIGURATIONS:
+            for strategy in ("mirage",) if stage == "capacity" else CONFIGURATIONS:
                 item = Item(version, strategy, api)
                 weights[item.item_id()] = _weight(config, item, n, m, evidence)
-    return lpt(weights, config.nodes), weights
+    return tier_lpt(
+        weights, config.nodes, config.tiers.large_apis if config.tiers else frozenset()
+    ), weights
 
 
 def build_manifest(config: CampaignConfig) -> list[tuple[Item, int]]:
@@ -590,6 +952,22 @@ def _link(source: Path, dest: Path) -> None:
 def _validate_stage(config: CampaignConfig, stage: str | None) -> None:
     if stage is not None and (stage not in PILOT_STAGES or not config.pilot):
         raise ValueError("invalid pilot stage")
+    if stage == "storage" and (
+        not config.tiers or not config.pilot_evidence or config.gpus_per_node != 1
+    ):
+        raise ValueError("storage requires a failed tiered report and one GPU")
+    if stage == "capacity" and (
+        not config.tiers or config.gpus_per_node != 1 or config.workers_per_gpu != 1
+    ):
+        raise ValueError("capacity requires one large worker on one GPU")
+    if (
+        config.tiers
+        and stage in ("four", "node", "recovery")
+        and (not config.pilot_evidence or config.gpus_per_node != 4)
+    ):
+        raise ValueError(
+            "mixed validation needs the control report and four GPUs per node"
+        )
     if stage and (
         config.nodes != (4 if stage in ("four", "recovery") else 1)
         or stage in ("functional", "sweep")
@@ -632,13 +1010,43 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
     inputs = _inputs(config, stage=stage)
     profiles, evidence = inputs.profiles, inputs.evidence
     all_profiles = profiles
+    supplements = []
     if stage:
-        chosen = pilot_apis(
-            profiles, config.sampling_seed, sweep=stage in ("functional", "sweep")
-        )
+        sweep = stage in ("functional", "sweep")
+        population = profiles
+        if config.tiers and sweep:
+            population = {
+                a: r for a, r in profiles.items() if config.tiers.kind(a) == "ordinary"
+            }
+        if config.tiers and stage == "capacity":
+            chosen = list(config.tiers.capacity_indices())
+        elif config.tiers and stage == "storage":
+            chosen = [_storage_target(config.tiers, evidence)]
+        else:
+            chosen = pilot_apis(population, config.sampling_seed, sweep=sweep)
+            if config.tiers and not sweep:
+                for tier in TIERS:
+                    if not any(config.tiers.kind(a) == tier for a in chosen):
+                        candidates = [
+                            a for a in profiles if config.tiers.kind(a) == tier
+                        ]
+                        if not candidates:
+                            raise ValueError("missing mixed tier")
+                        supplements.append(
+                            min(
+                                candidates,
+                                key=lambda a: (
+                                    seed_for(config.sampling_seed, "pilot-api", a),
+                                    a,
+                                ),
+                            )
+                        )
+                chosen += supplements
+        if not chosen:
+            raise ValueError("no pilot API found")
         profiles = {api: profiles[api] for api in chosen}
-    selected, selected_ids = _selection(config, profiles)
-    order, weights = _assign(config, profiles, evidence, selected)
+    selected, selected_ids = _selection(config, profiles, stage)
+    order, weights = _assign(config, profiles, evidence, selected, stage)
     root = config.root
     root.mkdir(parents=True, exist_ok=False)
     for name in ("environments", "corpus", "items"):
@@ -668,34 +1076,47 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
     index["apis"] = {api: index["apis"][api] for api in profiles}
     index["identity"] = digest(index["apis"]).hex()
     atomic_json(frozen.corpus_index, index)
-    queues: Counter[int] = Counter()
+    queues: Counter[tuple[int, str]] = Counter()
     lines = []
     for identifier, node in order:
+        tier = config.tiers.kind(Item.parse(identifier).api) if config.tiers else ""
+        key = (node, tier)
         lines.append(
             canonical(
                 {
                     "item": identifier,
                     "node": node,
-                    "position": queues[node],
+                    "position": queues[key],
                     "weight": weights[identifier],
+                    **({"tier": tier} if tier else {}),
                 }
             )
         )
-        queues[node] += 1
+        queues[key] += 1
     atomic_write(root / "manifest.jsonl", ("\n".join(lines) + "\n").encode())
     times = {}
     for item, weight in weights.items():
-        group = item.rsplit("/", 1)[0]
+        group, api = item.rsplit("/", 1)
+        fit = (
+            evidence.get("tiers", {}).get(config.tiers.kind(api), {})
+            if config.tiers
+            else evidence
+        )
         seconds = (
             1.0
             if config.placement == "B2"
-            else evidence.get("b1_seconds_per_weight", {}).get(group)
+            else fit.get("b1_seconds_per_weight", {}).get(group)
         )
         if seconds is not None:
             times[item] = seconds * weight
     plan = (
         simulate_assignment(
-            weights, times, config.nodes, config.workers_per_gpu * config.gpus_per_node
+            weights,
+            times,
+            config.nodes,
+            config.workers_per_gpu * config.gpus_per_node,
+            large_apis=config.tiers.large_apis if config.tiers else frozenset(),
+            workers_per_gpu=config.workers_per_gpu,
         )
         if len(times) == len(weights)
         else None
@@ -714,6 +1135,14 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
         )
     data = {
         "settings": frozen.as_dict(),
+        **(
+            {
+                "tier_digest": config.tiers.fingerprint(),
+                "supplemental_apis": supplements,
+            }
+            if config.tiers
+            else {}
+        ),
         "stage": stage,
         "population": {
             api: (len(rows), sum(r["primaries"] for r in rows))
@@ -747,7 +1176,7 @@ def read_campaign(root: Path) -> CampaignConfig:
         data.get("created_by") != CAMPAIGN_SCHEMA
         or "stage" not in data
         or not isinstance(settings, dict)
-        or set(settings) != {f.name for f in fields(CampaignConfig)}
+        or set(settings) | {"tiers"} != {f.name for f in fields(CampaignConfig)}
     ):
         raise ValueError("unsupported or incomplete frozen campaign")
     config = CampaignConfig.resolve(settings, root)
@@ -770,6 +1199,14 @@ def item_binding(
             if row["item"] == name:
                 return {
                     "item": name,
+                    **(
+                        {
+                            "tier": config.tiers.kind(item.api),
+                            "tier_digest": meta["tier_digest"],
+                        }
+                        if config.tiers
+                        else {}
+                    ),
                     "campaign": file_sha(config.root / "campaign.json"),
                     "corpus": meta["corpus"],
                     "environment": fingerprint,
@@ -787,21 +1224,35 @@ def item_binding(
 def manifest_rows(root: Path) -> Iterator[tuple[Item, int]]:
     """Verify the complete matrix before returning work in frozen dispatch order."""
     apis = read_apis(root / "apis.txt")
-    expected = {f"{group}/{api}" for group in GROUPS for api in apis}
-    nodes = _read(root / "campaign.json")["settings"]["nodes"]
-    positions: Counter[int] = Counter()
+    meta = _read(root / "campaign.json")
+    groups = (
+        tuple(f"{v}/mirage" for v in VERSIONS)
+        if meta["stage"] == "capacity"
+        else GROUPS
+    )
+    expected = {f"{group}/{api}" for group in groups for api in apis}
+    nodes = meta["settings"]["nodes"]
+    data = meta["settings"].get("tiers")
+    plan = TierPlan.resolve(data) if data else None
+    if (plan.fingerprint() if plan else None) != meta.get("tier_digest"):
+        raise ValueError("manifest plan mismatch")
+    positions: Counter[tuple[int, str | None]] = Counter()
+    weights = {}
     rows = []
     with (root / "manifest.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
             name, node = row["item"], row["node"]
             weight = row.get("weight")
+            tier = plan.kind(Item.parse(name).api) if plan else None
+            weights[name] = weight
             if (
                 name not in expected
                 or type(node) is not int
                 or not 0 <= node < nodes
                 or type(row["position"]) is not int
-                or row["position"] != positions[node]
+                or row["position"] != positions[node, tier]
+                or row.get("tier") != tier
                 or not isinstance(weight, (int, float))
                 or isinstance(weight, bool)
                 or not math.isfinite(weight)
@@ -811,8 +1262,12 @@ def manifest_rows(root: Path) -> Iterator[tuple[Item, int]]:
                     "invalid item, placement or queue position in manifest"
                 )
             expected.remove(name)
-            positions[node] += 1
+            positions[node, tier] += 1
             rows.append((Item.parse(name), node))
     if not rows or expected:
         raise ValueError("incomplete campaign matrix")
+    if plan and [(item.item_id(), node) for item, node in rows] != tier_lpt(
+        weights, nodes, plan.large_apis
+    ):
+        raise ValueError("manifest violates tiered LPT assignment")
     yield from rows

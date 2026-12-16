@@ -123,11 +123,17 @@ def _stream(
     indices: Sequence[int],
     start: float,
     save_prefix: Callable[[float], None],
+    progress: Callable[[Key], None] | None = None,
 ) -> Iterator[TestCase]:
     """Sample after the tenth complete source, before reading the eleventh."""
     from mirage.centaur.corpus import frozen_cases
 
-    for i, case in enumerate(frozen_cases(index, api, indices), start=1):
+    stream = (
+        frozen_cases(index, api, indices, progress=progress)
+        if progress
+        else frozen_cases(index, api, indices)
+    )
+    for i, case in enumerate(stream, start=1):
         yield case
         if i == 10 and len(indices) > i:
             save_prefix(time.monotonic() - start)
@@ -149,10 +155,7 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
     signals.gpu_uuid = device["uuid"]
     if config.pilot:
         signals.sample()
-    pilot = (
-        json.loads(config.pilot_evidence.read_bytes()) if config.pilot_evidence else {}
-    )
-    headroom = pilot.get("headroom_gib", env.get("headroom_gib", 2.0))
+    headroom = config.headroom(item.api, env.get("headroom_gib", 2.0))
     fraction = check_allocation(
         config.workers_per_gpu,
         config.threads_per_worker,
@@ -223,6 +226,7 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
                     "gpu_uuid": device["uuid"],
                     "startup_seconds": prep,
                     "fraction": fraction,
+                    **({"tier": config.tiers.kind(item.api)} if config.tiers else {}),
                 },
             },
         )
@@ -247,7 +251,12 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
             # Resolve the verified checkout once per nonempty item. The binding
             # stays local to this run, including all CO and RO calls.
             cases = _stream(
-                config.corpus_index, item.api, indices, signals.start, save_prefix
+                config.corpus_index,
+                item.api,
+                indices,
+                signals.start,
+                save_prefix,
+                lambda key: signals.send("materialization", key),
             )
             with using_centaur(centaur()) if indices else nullcontext():
                 for _ in adapter.run(
@@ -323,7 +332,7 @@ def _run(config: CampaignConfig, item: Item, signals: Signals) -> int:
 
 def worker(root: Path, item: Item) -> int:
     """A fresh worker never imports strategy state before verifying its runtime."""
-    config = read_campaign(root)
+    config = read_campaign(root).for_api(item.api)
     signals = Signals(config)
     signals.begin()
     _limits()
