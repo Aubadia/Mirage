@@ -94,6 +94,12 @@ def step_evidence(
         or {s["node"] for s in submissions} != set(range(cfg.nodes))
     ):
         return ["missing tiered submission windows"]
+    from mirage.cluster.assistance import handoffs
+
+    try:
+        helpers = handoffs(cfg, stage, details)
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        return [f"invalid assistance evidence: {exc}"]
     devices = {}
     steps = {}
     large = set()
@@ -106,14 +112,15 @@ def step_evidence(
             if (
                 key not in windows
                 or devices.setdefault((key, step), uuid) != uuid
-                or steps.setdefault((key, uuid), step) != step
+                or helpers.get(key) != step
+                and steps.setdefault((key, uuid), step) != step
             ):
                 errors.append(f"invalid GPU step or submission for {iid}")
                 continue
             window = windows[key]
             if record.get("node") != window["node"]:
                 errors.append(f"logical node mismatch for {iid}")
-            if w["tier"] == "large":
+            if w["tier"] == "large" and helpers.get(key) != step:
                 large.add((key, step))
             if w is not record["history"][-1] and window["outcome"] != "stopped":
                 errors.append(f"no stopped window for {iid}")
@@ -139,7 +146,9 @@ def step_evidence(
     handoffs = []
     for key, window in windows.items():
         exclusive = {step for job, step in large if job == key}
-        started = {step for job, step in devices if job == key}
+        started = {
+            step for job, step in devices if job == key and step != helpers.get(key)
+        }
         if len(exclusive) > 1 or len(started) > cfg.gpus_per_node:
             errors.append("invalid exclusive step count")
         if window["outcome"] != "finished":
@@ -415,6 +424,7 @@ def space_projection(
     workers: int,
     *,
     supplement: Mapping[str, Any] | None = None,
+    assisted: bool = False,
 ) -> dict[str, Any]:
     """Estimate incremental physical bytes from completed histories and concurrent writers."""
     measurements = {
@@ -449,6 +459,7 @@ def space_projection(
         large_peak=measurements["large"]["projected_peak"],
         retained=sum(x["retained"] for x in measurements.values()),
         workers=workers,
+        assisted=assisted,
     )
     return {
         **result,

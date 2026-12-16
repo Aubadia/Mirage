@@ -407,7 +407,7 @@ def analyze(root: Path, confirmations: Path | None = None) -> dict[str, Any]:
     """Use reviewed, reproduced findings only, never promote mismatches automatically."""
     config = read_campaign(root)
     campaign = json.loads((root / "campaign.json").read_bytes())
-    if campaign["stage"] in ("capacity", "storage"):
+    if campaign["stage"] in ("capacity", "storage", "pressure"):
         raise ValueError(
             f"{campaign['stage']} diagnostics are excluded from research counts. Use pilot-report"
         )

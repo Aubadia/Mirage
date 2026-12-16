@@ -43,6 +43,7 @@ PHASES: tuple[ProgressPhase, ...] = get_args(ProgressPhase)
 CAMPAIGN_SCHEMA = "mirage-campaign-v1"
 PILOT_STAGES = (
     "capacity",
+    "pressure",
     "functional",
     "sweep",
     "node",
@@ -378,6 +379,8 @@ def _selection(
     selected = (
         config.tiers.capacity_indices()
         if config.tiers and stage == "capacity"
+        else config.tiers.pressure_indices()
+        if config.tiers and stage == "pressure"
         else {
             api: select_cases(api, len(rows), config) for api, rows in profiles.items()
         }
@@ -576,6 +579,7 @@ def _check_storage(plan: TierPlan, evidence: Mapping[str, Any]) -> None:
         large_peak=data["large_peak"],
         retained=data["retained"],
         workers=evidence["workers_per_gpu"],
+        assisted="assistance" in evidence,
     )
     if any(data.get(k) != v for k, v in check.items()):
         raise ValueError("storage evidence mismatch")
@@ -589,7 +593,14 @@ def _tier_evidence(config: CampaignConfig, evidence: Mapping[str, Any]) -> None:
     if not plan:
         if any(
             k in evidence
-            for k in ("tier_digest", "capacity", "large_deadlines", "tiers", "storage")
+            for k in (
+                "tier_digest",
+                "capacity",
+                "large_deadlines",
+                "tiers",
+                "storage",
+                "assistance",
+            )
         ):
             raise ValueError("cannot remove a pilot tier plan")
         return
@@ -843,7 +854,7 @@ def _inputs(
         if (
             preparing
             and config.tiers
-            and not config.pilot
+            and (not config.pilot or "assistance" in evidence)
             and shutil.disk_usage(config.corpus_index.parent).free
             < evidence["storage"]["required"]
         ):
@@ -852,12 +863,20 @@ def _inputs(
         corpus = (
             corpus_fingerprint(index["apis"]) if frozen is None else frozen["corpus"]
         )
+        target = evidence
+        if "assistance" in evidence:
+            from mirage.cluster.assistance import verify_assistance
+
+            if config.pilot and stage not in ("four", "recovery"):
+                raise ValueError("assistance requires the mixed validation stages")
+            verify_assistance(config, evidence, preparing=preparing)
+            target = evidence["assistance"]
         if (
             evidence.get("placement") != config.placement
             or evidence.get("policy") != policy.fingerprint()
-            or evidence.get("environments")
+            or target.get("environments")
             != {v: e["fingerprint"] for v, e in envs.items()}
-            or evidence.get("environment_records")
+            or target.get("environment_records")
             != {v: sha(payload) for v, payload in records.items()}
             or evidence.get("corpus") != corpus
         ):
@@ -911,6 +930,14 @@ def _weight(
     return fit[0] + fit[1] * n + fit[2] * m
 
 
+def _strategies(stage: str | None) -> tuple[str, ...]:
+    if stage == "capacity":
+        return ("mirage",)
+    if stage == "pressure":
+        return ("centaur",)
+    return tuple(CONFIGURATIONS)
+
+
 def _assign(
     config: CampaignConfig,
     profiles: dict[str, Any],
@@ -924,7 +951,7 @@ def _assign(
         n = len(indices)
         m = sum(profiles[api][i]["primaries"] for i in indices)
         for version in VERSIONS:
-            for strategy in ("mirage",) if stage == "capacity" else CONFIGURATIONS:
+            for strategy in _strategies(stage):
                 item = Item(version, strategy, api)
                 weights[item.item_id()] = _weight(config, item, n, m, evidence)
     return tier_lpt(
@@ -952,6 +979,14 @@ def _link(source: Path, dest: Path) -> None:
 def _validate_stage(config: CampaignConfig, stage: str | None) -> None:
     if stage is not None and (stage not in PILOT_STAGES or not config.pilot):
         raise ValueError("invalid pilot stage")
+    if stage == "pressure" and (
+        not config.tiers
+        or config.pilot_evidence
+        or config.gpus_per_node != 4
+        or config.workers_per_gpu != 8
+        or config.placement != "B1"
+    ):
+        raise ValueError("pressure requires a separate four-GPU W=8 tiered pilot")
     if stage == "storage" and (
         not config.tiers or not config.pilot_evidence or config.gpus_per_node != 1
     ):
@@ -1020,6 +1055,8 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
             }
         if config.tiers and stage == "capacity":
             chosen = list(config.tiers.capacity_indices())
+        elif config.tiers and stage == "pressure":
+            chosen = list(config.tiers.pressure_indices())
         elif config.tiers and stage == "storage":
             chosen = [_storage_target(config.tiers, evidence)]
         else:
@@ -1109,6 +1146,7 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
         )
         if seconds is not None:
             times[item] = seconds * weight
+    assistance = evidence.get("assistance", {})
     plan = (
         simulate_assignment(
             weights,
@@ -1117,6 +1155,8 @@ def freeze_campaign(config: CampaignConfig, *, stage: str | None = None) -> Path
             config.workers_per_gpu * config.gpus_per_node,
             large_apis=config.tiers.large_apis if config.tiers else frozenset(),
             workers_per_gpu=config.workers_per_gpu,
+            assisted_apis=frozenset(assistance.get("eligible", ())),
+            helper_delay=assistance.get("helper_delay", 0),
         )
         if len(times) == len(weights)
         else None
@@ -1225,11 +1265,7 @@ def manifest_rows(root: Path) -> Iterator[tuple[Item, int]]:
     """Verify the complete matrix before returning work in frozen dispatch order."""
     apis = read_apis(root / "apis.txt")
     meta = _read(root / "campaign.json")
-    groups = (
-        tuple(f"{v}/mirage" for v in VERSIONS)
-        if meta["stage"] == "capacity"
-        else GROUPS
-    )
+    groups = tuple(f"{v}/{s}" for v in VERSIONS for s in _strategies(meta["stage"]))
     expected = {f"{group}/{api}" for group in groups for api in apis}
     nodes = meta["settings"]["nodes"]
     data = meta["settings"].get("tiers")

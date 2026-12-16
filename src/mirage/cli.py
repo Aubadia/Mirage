@@ -118,6 +118,26 @@ def _parser() -> argparse.ArgumentParser:
     evidence.add_argument("--node", type=Path)
     evidence.add_argument("--capacity", type=Path)
     evidence.add_argument("--capacity-replays", type=Path)
+    evidence.add_argument(
+        "--pressure",
+        type=Path,
+        help="completed one-node assistance pressure diagnostic",
+    )
+    evidence.add_argument(
+        "--reference-sources",
+        type=Path,
+        help="original pilot's verified mirage package directory",
+    )
+    evidence.add_argument(
+        "--pressure-sources",
+        type=Path,
+        help="verified package from the pressure run, paired with --current-config",
+    )
+    evidence.add_argument(
+        "--current-config",
+        type=Path,
+        help="new preflight settings for a reporting-only change after pressure",
+    )
     evidence.add_argument("--functional", type=Path)
     evidence.add_argument("--recovery", type=Path)
     evidence.add_argument(
@@ -301,6 +321,10 @@ def dispatch(argv: list[str]) -> int:
                     capacity_replays=args.capacity_replays,
                     recovery=args.recovery,
                     storage=args.storage,
+                    pressure=args.pressure,
+                    reference_sources=args.reference_sources,
+                    pressure_sources=args.pressure_sources,
+                    current_config=args.current_config,
                     available_cpus=args.available_cpus,
                 ),
                 args.output,

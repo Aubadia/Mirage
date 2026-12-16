@@ -276,7 +276,14 @@ def _close_interrupted(journal: FileJournal, reason: str | None = None) -> None:
         )
 
 
-def _supervise(config: CampaignConfig, item: Item, directory: Path) -> None:
+def _supervise(
+    config: CampaignConfig,
+    item: Item,
+    directory: Path,
+    *,
+    guarded_queue: Path | None = None,
+    fresh: bool = False,
+) -> None:
     campaign = file_sha(config.root / "campaign.json")
     if _complete(directory, item, campaign):
         return
@@ -328,6 +335,18 @@ def _supervise(config: CampaignConfig, item: Item, directory: Path) -> None:
             if code == 70
             else "crash"
         )
+        # An unplanned replacement on the assistant would reopen an old
+        # history. Charge the normal restart, but leave it to a new submission.
+        halt = (
+            not external
+            and guarded_queue is not None
+            and (fresh or reason in ("infra_error", "timeout", "integration_error"))
+        )
+        if halt and guarded_queue is not None:
+            atomic_json(
+                guarded_queue / "FAILED", {"item": item.item_id(), "reason": reason}
+            )
+            atomic_write(guarded_queue / "STOP", b"stop")
         with FileJournal(
             directory, "supervisor", streaming=True, lease_timeout=10.0
         ) as journal:
@@ -403,19 +422,34 @@ def _supervise(config: CampaignConfig, item: Item, directory: Path) -> None:
                 ("executions", "restart", attempt),
                 {"event": "restart", "summary": {"count": restarts}},
             )
+            if halt:
+                return
 
 
-def supervise(config: CampaignConfig, item: Item) -> None:
+def supervise(
+    config: CampaignConfig,
+    item: Item,
+    *,
+    fresh: bool = False,
+    guarded_queue: Path | None = None,
+) -> None:
     """Fence overlapping Slurm submissions, including the replacement-process interval."""
     directory = config.root / "items" / item.item_id()
-    directory.mkdir(parents=True, exist_ok=True)
+    # An assistant may create a new history, never enter a pre-existing one.
+    directory.mkdir(parents=True, exist_ok=not fresh)
     with (directory / ".supervision").open("a+b") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
         try:
-            _supervise(config.for_api(item.api), item, directory)
+            _supervise(
+                config.for_api(item.api),
+                item,
+                directory,
+                guarded_queue=guarded_queue,
+                fresh=fresh,
+            )
         except ItemFinalized:
             # The previous child may have completed after the check but
             # before releasing its lease. Validate that exact binding and DONE.
@@ -441,7 +475,14 @@ def _serve_slot(
         item = Item.parse(job)
         if config.tiers and (config.tiers.kind(item.api) == "large") != large:
             raise ValueError("item dispatched to the wrong tier")
-        supervise(config, item)
+        if gpu == config.gpus_per_node:
+            if not large or item.api not in json.loads((queue / "TRACK").read_bytes()):
+                raise ValueError("unqualified assistance request")
+            supervise(config, item, fresh=True, guarded_queue=queue)
+        elif (queue / "TRACK").exists():
+            supervise(config, item, guarded_queue=queue)
+        else:
+            supervise(config, item)
 
 
 def gpu_step(root: Path, queue: Path, gpu: int) -> None:
@@ -451,8 +492,9 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
     _signals()
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     cpus = int(os.getenv("SLURM_CPUS_PER_TASK", "0"))
+    helper = _helper_step(config, queue, gpu)
     if (
-        not 0 <= gpu < config.gpus_per_node
+        not (0 <= gpu < config.gpus_per_node or helper)
         or not visible
         or "," in visible
         or cpus < config.workers_per_gpu * config.threads_per_worker + 1
@@ -464,9 +506,10 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
     def check_memory(*, large: bool = False) -> int:
         # Device capacity alone can hide resident allocations on a newly
         # assigned GPU. Check once before any of this step's workers starts.
+        record = (queue / "TRACK").exists() or helper
         query = [
             "nvidia-smi",
-            "--query-gpu=memory.free",
+            "--query-gpu=uuid,memory.free" if record else "--query-gpu=memory.free",
             "--format=csv,noheader,nounits",
         ]
         free = subprocess.check_output(query, text=True, timeout=15).splitlines()
@@ -499,9 +542,44 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
             else config.workers_per_gpu * config.gpu_memory_gib
         )
         required = 1024 * (amount + margin)
-        if len(free) != 1 or int(free[0]) < required:
+        if len(free) != 1:
+            raise ValueError("unverifiable device")
+        uid, _, amount_mib = free[0].rpartition(",")
+        if int(amount_mib) < required:
             raise ValueError("insufficient free GPU memory or unverifiable headroom")
-        return int(free[0])
+        path = queue / f"gpu-{gpu}.json"
+        if record and plan and not path.exists():
+            step = os.environ.get("SLURM_STEP_ID")
+            host = _host_gib(config, queue, gpu)
+            if (
+                not step
+                or not uid.startswith("GPU-")
+                or int(os.getenv("SLURM_MEM_PER_NODE", "0")) < host * 1024
+            ):
+                raise ValueError("missing step, UUID or host reservation")
+            if helper:
+                previous = json.loads((queue / "ASSIST").read_bytes())["initial"]
+                if (
+                    len(previous) != 4
+                    or uid not in {d["gpu_uuid"] for d in previous[1:]}
+                    or uid == previous[0]["gpu_uuid"]
+                    or step in {d["step"] for d in previous}
+                ):
+                    raise ValueError(
+                        "assistant did not receive a released ordinary device"
+                    )
+            atomic_json(
+                path,
+                {
+                    "step": step,
+                    "gpu_uuid": uid,
+                    "free_mib": int(amount_mib),
+                    "cpus": cpus,
+                    "host_gib": host,
+                    "at": time.time(),
+                },
+            )
+        return int(amount_mib)
 
     # An empty reply ends the large lane only after its last child, item lease,
     # and post-completion deduplication have all finished.
@@ -526,6 +604,11 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
                     task.result()
 
         try:
+            if helper:
+                if not _STOP.is_set() and not (queue / "STOP").exists():
+                    check_memory(large=True)
+                    serve(large=True)
+                return
             if exclusive:
                 check_memory(large=True)
                 serve(large=True)
@@ -547,16 +630,35 @@ def gpu_step(root: Path, queue: Path, gpu: int) -> None:
             _STOP.set()
 
 
+def _helper_step(config: CampaignConfig, queue: Path, gpu: int) -> bool:
+    return bool(
+        config.tiers
+        and gpu == config.gpus_per_node == 4
+        and (queue / "ASSIST").is_file()
+    )
+
+
+def _host_gib(config: CampaignConfig, queue: Path, gpu: int) -> int:
+    plan = config.tiers
+    if plan is None:
+        raise ValueError("missing tier plan")
+    if _helper_step(config, queue, gpu):
+        return 3 * plan.ordinary_host_gib
+    designated = gpu == 0 and (config.gpus_per_node == 4 or (queue / "LARGE").exists())
+    return plan.large_host_gib if designated else plan.ordinary_host_gib
+
+
 def srun_command(config: CampaignConfig, queue: Path, gpu: int) -> list[str]:
     """Request one independent step without inheriting the entire node allocation."""
     cpus = config.workers_per_gpu * config.threads_per_worker + 1
+    if not 0 <= gpu < config.gpus_per_node and not _helper_step(config, queue, gpu):
+        raise ValueError("invalid GPU step")
     memory = []
     node_mib = int(os.environ.get("SLURM_MEM_PER_NODE", "0"))
     if config.tiers:
         plan = config.tiers
         mixed = config.gpus_per_node == 4
-        designated = gpu == 0 and (mixed or (queue / "LARGE").exists())
-        share = 1024 * (plan.large_host_gib if designated else plan.ordinary_host_gib)
+        share = 1024 * _host_gib(config, queue, gpu)
         minimum = (
             1024
             * (plan.large_host_gib + 3 * plan.ordinary_host_gib + plan.reserve_host_gib)
@@ -615,11 +717,15 @@ def launch_node(root: Path) -> None:
     ):
         raise ValueError("Slurm resources below frozen allocation")
     campaign = file_sha(config.root / "campaign.json")
-    jobs = deque(
-        item.item_id()
-        for item, n in manifest_rows(root)
-        if n == node and not _complete(root / "items" / item.item_id(), item, campaign)
-    )
+    jobs = deque()
+    assisted = bool(_eligible(config))
+    for item, n in manifest_rows(root):
+        if n != node:
+            continue
+        if not _complete(root / "items" / item.item_id(), item, campaign):
+            jobs.append(item.item_id())
+        elif assisted and config.tiers and config.tiers.kind(item.api) == "ordinary":
+            _released(root, item.item_id(), campaign)
     if not jobs:
         return
     verify_sources(json.loads(p.read_bytes()) for p in config.environments.values())
@@ -627,6 +733,48 @@ def launch_node(root: Path) -> None:
     with submission(root, campaign, node) as stats:
         _run_steps(config, jobs, stats)
         stats["outcome"] = "stopped" if _STOP.is_set() else "finished"
+
+
+def _eligible(config: CampaignConfig) -> frozenset[str]:
+    if not config.tiers or config.gpus_per_node != 4:
+        return frozenset()
+    if config.pilot_evidence:
+        proof = json.loads(config.pilot_evidence.read_bytes()).get("assistance")
+        return frozenset(proof["eligible"]) if proof else frozenset()
+    if (
+        config.pilot
+        and json.loads((config.root / "campaign.json").read_bytes())["stage"]
+        == "pressure"
+    ):
+        return config.tiers.assistance_candidates
+    return frozenset()
+
+
+def _released(root: Path, name: str, campaign: str) -> None:
+    # The supervisor has already checked the full journal. Verify its seal
+    # and both leases without scanning every observation a second time.
+    folder = root / "items" / name
+    try:
+        with (
+            (folder / ".supervision").open("r+b") as supervisor,
+            (folder / ".lease").open("r+b") as writer,
+        ):
+            for lease in (supervisor, writer):
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            done = json.loads((folder / "DONE").read_bytes())
+            path = folder / "item.json"
+            summary = json.loads(path.read_bytes())
+            if (
+                not done.get("commit")
+                or file_sha(path) != done.get("summary")
+                or summary.get("campaign") != campaign
+                or summary.get("item") != name
+                or summary.get("status") not in ("completed", "unsupported")
+                or summary.get("counts", {}).get("infra_errors")
+            ):
+                raise RuntimeError("invalid ordinary completion before assistance")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("ordinary step has not released its committed work") from exc
 
 
 def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) -> None:
@@ -649,6 +797,9 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
         jobs = deque(
             i for i in jobs if config.tiers.kind(Item.parse(i).api) == "ordinary"
         )
+    eligible = _eligible(config) if large else frozenset()
+    ordinary = tuple(jobs) if eligible else ()
+    handoff: dict[str, Any] | None = None
     launch = time.monotonic()
     released = None
     with tempfile.TemporaryDirectory(
@@ -657,6 +808,14 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
         queue = Path(tmp)
         if large:
             atomic_write(queue / "LARGE", b"1")
+        if eligible:
+            atomic_json(queue / "TRACK", sorted(eligible))
+
+        def stopping() -> bool:
+            if (queue / "STOP").exists():
+                _STOP.set()
+            return _STOP.is_set()
+
         steps = []
         try:
             for gpu in range(config.gpus_per_node):
@@ -667,22 +826,95 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
                 )
             signaled = False
             while any(p.poll() is None for p in steps):
-                if any(p.returncode for p in steps):
+                if any(p.poll() not in (None, 0) for p in steps):
                     raise RuntimeError("GPU step failed")
-                if _STOP.is_set() and not signaled:
+                if stopping() and not signaled:
                     signaled = True
                     # The srun client and a container wrapper are not the worker.
                     # Use the shared per-node queue to signal all of its slot owners.
                     atomic_write(queue / "STOP", b"stop")
+                if (
+                    eligible
+                    and not jobs
+                    and large
+                    and handoff is None
+                    and not _STOP.is_set()
+                    and steps[0].poll() is None
+                    and all(p.poll() == 0 for p in steps[1:4])
+                    and (queue / "gpu-0.json").exists()
+                    and reserve()
+                ):
+                    # Exit of all ordinary srun clients releases their host
+                    # allocations. Never reuse an existing step's 160 GiB.
+                    token = file_sha(config.root / "campaign.json")
+                    for name in ordinary:
+                        if stopping():
+                            break
+                        _released(config.root, name, token)
+                    if stopping():
+                        continue
+                    initial = [
+                        json.loads((queue / f"gpu-{i}.json").read_bytes())
+                        for i in range(4)
+                    ]
+                    if any(
+                        len({d[k] for d in initial}) != 4 for k in ("step", "gpu_uuid")
+                    ):
+                        raise RuntimeError("non-exclusive initial GPU steps")
+                    if (
+                        not _STOP.is_set()
+                        and reserve()
+                        and any(
+                            Item.parse(i).api in eligible
+                            and not (config.root / "items" / i).exists()
+                            for i in large
+                        )
+                    ):
+                        handoff = {
+                            "initial": initial,
+                            "drained": time.time(),
+                            "items": [],
+                        }
+                        stats["assistance"] = handoff
+                        atomic_json(queue / "ASSIST", handoff)
+                        steps.append(
+                            subprocess.Popen(
+                                srun_command(config, queue, 4), start_new_session=True
+                            )
+                        )
+                    else:
+                        eligible = frozenset()
                 requests = sorted(queue.glob("*.ready"))
-                if requests and not _STOP.is_set():
-                    reserve()
+                checked = False
                 for request in requests:
                     exclusive = request.name.endswith(".large.ready")
-                    if exclusive and request.name != "0000-0000.large.ready":
+                    helper = (
+                        request.name == "0004-0000.large.ready" and handoff is not None
+                    )
+                    if (
+                        exclusive
+                        and not helper
+                        and request.name != "0000-0000.large.ready"
+                    ):
                         raise ValueError("unexpected large GPU request")
                     pending = large if exclusive else jobs
-                    name = pending.popleft() if pending and not _STOP.is_set() else ""
+                    if (
+                        helper
+                        and pending
+                        and not _STOP.is_set()
+                        and (
+                            Item.parse(pending[0]).api not in eligible
+                            or (config.root / "items" / pending[0]).exists()
+                        )
+                    ):
+                        # Leave this request ready for the next head. A
+                        # previously opened history belongs to the main step.
+                        continue
+                    if pending and not checked and not stopping():
+                        checked = reserve()
+                    name = pending.popleft() if pending and not stopping() else ""
+                    if name and helper and handoff is not None:
+                        handoff["items"].append({"item": name, "at": time.time()})
                     request.unlink()
                     if name and stats["launcher_seconds"] is None:
                         stats["launcher_seconds"] = time.monotonic() - launch
@@ -690,12 +922,17 @@ def _run_steps(config: CampaignConfig, jobs: deque[str], stats: dict[str, Any]) 
                         released = time.monotonic()
                     atomic_write(request.with_suffix(".task"), name.encode())
                 time.sleep(0.05)
+            if handoff is not None and (queue / "gpu-4.json").exists():
+                handoff["device"] = json.loads((queue / "gpu-4.json").read_bytes())
             if (queue / "transition.json").exists():
                 stats["transition"] = json.loads(
                     (queue / "transition.json").read_bytes()
                 )
             if any(p.wait() for p in steps):
                 raise RuntimeError("GPU step terminated abnormally")
+            if (queue / "FAILED").exists():
+                stats["failure"] = json.loads((queue / "FAILED").read_bytes())
+                raise RuntimeError("assisted submission drained after a worker failure")
         finally:
             for step in steps:
                 if step.poll() is None:

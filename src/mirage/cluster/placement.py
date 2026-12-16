@@ -165,31 +165,65 @@ def simulate_assignment(
     *,
     large_apis: AbstractSet[str] = frozenset(),
     workers_per_gpu: int = 1,
+    assisted_apis: AbstractSet[str] = frozenset(),
+    helper_delay: float = 0,
 ) -> dict[str, Any]:
-    """Model one sequential large queue per node, then release its GPU to ordinary work."""
+    """Simulate the frozen FIFO queues, with optional assistance after drain."""
+    if (
+        helper_delay < 0
+        or not math.isfinite(helper_delay)
+        or not assisted_apis <= large_apis
+        or assisted_apis
+        and slots != workers_per_gpu * 4
+    ):
+        raise ValueError("invalid assistance estimate")
     if not 1 <= workers_per_gpu <= slots or slots % workers_per_gpu:
         raise ValueError("invalid GPU worker count")
     queues: list[list[float]] = [[] for _ in range(nodes)]
     blocked = [0.0] * nodes
+    large_jobs: list[list[tuple[float, bool]]] = [[] for _ in range(nodes)]
     for name, node in tier_lpt(weights, nodes, large_apis):
         seconds = durations[name]
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("invalid measured time")
         if name.rsplit("/", 1)[-1] in large_apis:
             blocked[node] += seconds
+            if assisted_apis:
+                large_jobs[node].append(
+                    (seconds, name.rsplit("/", 1)[-1] in assisted_apis)
+                )
         else:
             queues[node].append(seconds)
+    total_large = sum(blocked)
+    for node, work in enumerate(large_jobs):
+        if not work:
+            continue
+        drain, _ = simulate([queues[node]], slots - workers_per_gpu)
+        if drain + helper_delay >= blocked[node]:
+            continue
+        # At this point ordinary work ends before the helper starts. Model
+        # dispatch order separately from completion. The first step wins ties.
+        main = last = 0.0
+        helper = drain + helper_delay
+        for duration, eligible in work:
+            if eligible and max(last, helper) < max(last, main):
+                last = max(last, helper)
+                helper = last + duration
+            else:
+                last = max(last, main)
+                main = last + duration
+        blocked[node] = max(main, helper)
     makespan, imbalance = simulate(
         queues, slots, blocked=blocked, workers_per_gpu=workers_per_gpu
     )
-    occupied = sum(durations.values()) + (workers_per_gpu - 1) * sum(blocked)
+    occupied = sum(durations.values()) + (workers_per_gpu - 1) * total_large
     return {
         "makespan": makespan,
         "imbalance": imbalance,
         "lower_bound": max(
             max(durations.values(), default=0),
             occupied / (nodes * slots),
-            sum(blocked) / nodes,
+            total_large / (nodes * (2 if assisted_apis else 1)),
         ),
     }
 

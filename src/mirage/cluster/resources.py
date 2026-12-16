@@ -273,6 +273,33 @@ class TierPlan:
                 return {a: sorted(ix) for a, ix in sorted(indices.items())}
         raise ValueError("missing large tier mutation candidate")
 
+    @cached_property
+    def assistance_candidates(self) -> frozenset[str]:
+        """Screen full-population maxima before the independent pressure check."""
+        return frozenset(
+            p.api
+            for p in self.profiles
+            if GIB <= p.maximum <= 13 * GIB
+            and p.api not in {"torch.logical_or", "torch.outer"}
+        )
+
+    def pressure_indices(self) -> dict[str, list[int]]:
+        """Use maximum originals and up to 24 cheap ordinary step witnesses."""
+        ordinary = [
+            p.api
+            for p in self.profiles
+            if p.tier == "ordinary" and 0 < p.maximum <= 1024**2
+        ][:12]
+        if not ordinary or not self.assistance_candidates:
+            raise ValueError("insufficient pressure check inputs")
+        result = {}
+        for api in sorted(self.assistance_candidates.union(ordinary)):
+            index = self.by_api[api].first_maximum
+            if index is None:
+                raise ValueError("missing pressure maximum")
+            result[api] = [index]
+        return result
+
     @property
     def minimum_free_bytes(self) -> int:
         return (self.free_bytes_after_freeze * self.reserve_percent + 99) // 100
@@ -322,8 +349,9 @@ def storage_check(
     large_peak: int,
     retained: int,
     workers: int,
+    assisted: bool = False,
 ) -> dict[str, Any]:
-    """Charge retained data plus the larger of the mixed and all-ordinary writer peaks."""
+    """Charge retained data plus the largest simultaneous writer bound."""
     if any(
         type(x) is not int or x <= 0
         for x in (ordinary_peak, large_peak, retained, workers)
@@ -332,6 +360,9 @@ def storage_check(
     in_flight = max(
         4 * large_peak + 12 * workers * ordinary_peak, 16 * workers * ordinary_peak
     )
+    if assisted:
+        # Each node is mixed, all ordinary, or drained with two large writers.
+        in_flight = max(in_flight, 8 * large_peak)
     total = retained + in_flight + plan.minimum_free_bytes
     return {
         "ordinary_peak": ordinary_peak,

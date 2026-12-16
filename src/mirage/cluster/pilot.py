@@ -228,6 +228,14 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
         }
         if plan:
             details[iid].update(node=logical_node, finished=events[-1]["time"])
+        if stage == "pressure" and large:
+            try:
+                details[iid]["both_calls"] = (
+                    len(capacity_calls(item, events, None)) == 1
+                )
+            except ValueError:
+                # A missing call disqualifies this API for both builds.
+                details[iid]["both_calls"] = False
     timing = submission_times(root, binding)
     duration = timing["active_wall_seconds"]
     if duration is None:
@@ -310,13 +318,20 @@ def _identity(sample: _Measurement) -> dict[str, Any]:
 
 
 def _deadlines(
-    verified: Sequence[_Measurement], *, large: bool = False
+    verified: Sequence[_Measurement],
+    *,
+    large: bool = False,
+    pressure: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Carry forward only verified gaps, keeping each phase on its own clock."""
     gaps = {
         p: max((m.details["large_gaps"] if large else m.gaps)[p] for m in verified)
         for p in (*PHASES, "heartbeat")
     }
+    if pressure is not None:
+        # Diagnostics inform safety clocks only. Placement uses the mixed sample.
+        observed = pressure["large_gaps" if large else "ordinary_gaps"]
+        gaps = {p: max(value, observed[p]) for p, value in gaps.items()}
     return {
         "heartbeat_timeout_seconds": max(60.0, 3 * gaps["heartbeat"]),
         "progress_timeout_seconds": {p: max(600.0, 3 * gaps[p]) for p in PHASES},
@@ -439,6 +454,7 @@ def verify_storage_history(
         report["capacity"],
         report["workers_per_gpu"],
         supplement=proof,
+        assisted="assistance" in report,
     )
     if observed["measurements"] != budget["measurements"] or not observed["fits"]:
         raise ValueError("changed physical measurements or insufficient space")
@@ -455,6 +471,10 @@ def pilot_report(
     capacity_replays: Path | None = None,
     recovery: Path | None = None,
     storage: Path | None = None,
+    pressure: Path | None = None,
+    reference_sources: Path | None = None,
+    pressure_sources: Path | None = None,
+    current_config: Path | None = None,
     available_cpus: int | None = None,
 ) -> dict[str, Any]:
     """First choose W, then fit placement, finally validate the four-node repeat."""
@@ -538,7 +558,17 @@ def pilot_report(
     else:
         missing.append("functional")
     plan = control.config.tiers
-    if not plan and (capacity or capacity_replays or storage):
+    if (pressure is None) != (reference_sources is None) or pressure and not node:
+        raise ValueError(
+            "assistance requires pressure, reference sources and one-node histories"
+        )
+    if (pressure_sources is None) != (current_config is None) or (
+        current_config is not None and pressure is None
+    ):
+        raise ValueError(
+            "pressure sources and current config require each other and pressure"
+        )
+    if not plan and (capacity or capacity_replays or storage or pressure):
         raise ValueError("single-policy sweep cannot consume tier evidence")
     if storage is not None and node is None:
         raise ValueError("storage diagnostic requires one-node evidence")
@@ -601,11 +631,45 @@ def pilot_report(
         launcher_shutdown_seconds=first.details["launcher_shutdown_seconds"],
     )
     verified.append(first)
+    mixed_identity = base
+    pressure_data = None
+    if pressure and reference_sources:
+        from mirage.cluster.assistance import qualification
+
+        current = (
+            CampaignConfig.resolve(
+                json.loads(current_config.read_bytes()), current_config.parent
+            )
+            if current_config is not None
+            else None
+        )
+        proof = qualification(
+            report,
+            pressure,
+            reference_sources,
+            pressure_sources=pressure_sources,
+            current=current,
+        )
+        pressure_data = proof["pressure"]
+        report["assistance"] = proof
+        mixed_identity = {
+            **base,
+            "environments": proof["environments"],
+            "environment_records": proof["environment_records"],
+        }
+
+    def matches(sample: _Measurement) -> bool:
+        path = sample.config.pilot_evidence
+        attached = json.loads(path.read_bytes()).get("assistance") if path else None
+        return _identity(sample) == mixed_identity and attached == report.get(
+            "assistance"
+        )
+
     if four:
         last = _measure(four, "four", headroom_gib)
         if (
             last.errors
-            or _identity(last) != base
+            or not matches(last)
             or last.config.nodes != 4
             or last.config.gpus_per_node != first.config.gpus_per_node
             or last.config.workers_per_gpu != winner
@@ -629,7 +693,7 @@ def pilot_report(
         resumed = _measure(recovery, "recovery", headroom_gib)
         if (
             resumed.errors
-            or _identity(resumed) != base
+            or not matches(resumed)
             or resumed.config.workers_per_gpu != winner
             or resumed.config.gpus_per_node != first.config.gpus_per_node
             or resumed.config.placement != report["placement"]
@@ -646,7 +710,9 @@ def pilot_report(
     else:
         missing.append("recovery")
     if plan:
-        report["large_deadlines"] = _deadlines(verified, large=True)
+        report["large_deadlines"] = _deadlines(
+            verified, large=True, pressure=pressure_data
+        )
         report["storage"] = space_projection(
             plan,
             first.meta["population"],
@@ -656,9 +722,10 @@ def pilot_report(
             supplement=storage_witness(storage, report)
             if storage is not None
             else None,
+            assisted=pressure is not None,
         )
         if not report["storage"]["fits"]:
             missing.append("storage")
     report["accepted"] = not missing
-    report.update(_deadlines(verified))
+    report.update(_deadlines(verified, pressure=pressure_data))
     return report
