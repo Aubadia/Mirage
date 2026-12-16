@@ -41,6 +41,7 @@ Re-sync a non-editable installation after changing source files. The project and
 | [Path search](../specs/path_explorer.md) and [coverage](../specs/coverage_and_deduplication.md) | [Search tests](../tests/test_search.py) check distinct paths, proposal order, strategy learning, coverage by phase, deduplication and strategy restart. |
 | [Architecture](../specs/architecture.md) and [milestone](../specs/milestone.md) | [Adapter and Oracle tests](../tests/test_milestone.py) exercise original calls, injected groups, matched VJPs, replay and a frozen synthetic worker through analysis. |
 | [Parallel execution](../specs/parallel_execution.md) | [Corpus](../tests/test_corpus.py), [campaign](../tests/test_campaign.py) and [recovery](../tests/test_recovery.py) tests check portable inputs, placement, pilot decisions, RQ projections, interruption costs and journal integrity. |
+| [Same-node assistance](../specs/parallel_execution.md#large-input-scheduling-and-admission) | Check [dispatch and GPU reuse](../tests/test_large_assistance.py), [source and pressure evidence](../tests/test_assistance_evidence.py), [resource failures and admission](../tests/test_assistance_admission.py) and [measured deadlines](../tests/test_assistance_deadlines.py). |
 
 Only a cluster run can establish compatibility with the installed CUDA stacks, Slurm isolation and shared filesystem. Keep the two environment records and the measured pilot report for final review.
 
@@ -110,13 +111,15 @@ The CLI uses `prepare --inputs` or the checkout's `.tmp/fuzz_inputs` directory. 
 The default Linux launcher needs `bwrap`, an allocation with enforced GPU access, and permission to create isolated process and network namespaces. Workers receive a clean environment, read-only code, verified metadata, the current API's inputs, a writable item directory and disposable scratch. Replay opens the selected history read-only. Provide `--library-root /path/to/library-tree` for any additional required runtime libraries. Where the site provides its own equivalent isolation, pass `--isolation-prefix /path/to/argv.json` to preparation and both preflights. The file is a JSON array of launcher arguments preceding the Python command. The available placeholders are `{python}`, `{src}`, `{centaur}`, `{work}`, `{output}`, `{apis}`, `{inputs}`, `{campaign}` and `{item}`. Mount the required paths at their original locations. Only scratch and the active worker's item directory need write access. Keep login homes, credentials and unrelated files outside the container.
 
 ```bash
+# Set these once for all preflights and preparation. On the measured Nano4 setup use runtime_args=(--library-root "$BASE/python").
+runtime_args=()
 CLI_RAM=960G MIRAGE_LAUNCHER_PYTHON="$W/2.7.1/bin/python" mirage_cli prepare --centaur-root "$CENTAUR" \
-    --inputs "$INPUTS" --apis "$SETUP/apis.txt" --output "$SETUP/corpus"
+    "${runtime_args[@]}" --inputs "$INPUTS" --apis "$SETUP/apis.txt" --output "$SETUP/corpus"
 
 # Run the following GPU commands only when ready for compatibility checks.
 for v in 2.7.1 2.15.0; do
     MIRAGE_LAUNCHER_PYTHON="$W/$v/bin/python" mirage_cli preflight --centaur-root "$CENTAUR" \
-        --apis "$SETUP/apis.txt" --output "$SETUP/environments/$v.json"
+        "${runtime_args[@]}" --apis "$SETUP/apis.txt" --output "$SETUP/environments/$v.json"
 done
 ```
 
@@ -125,6 +128,8 @@ Inspect both environment files. Require a passed gate, the intended CUDA builds,
 Address a failed gate and use a fresh output location on the next attempt. An environment file with a failed status records the exception when the isolated process can finish writing it. A launch failure or abrupt termination may leave only the job log. Verify shared locks, sync and atomic renames across compute nodes during the separate recovery check.
 
 ## 4. Measure the 16-H200 pilot
+
+**Continuing the approved run.** Keep the sealed functional, sweep, capacity, replay, one-node and storage results. Restore the original paths and the `pilot_evidence` function below, then go to [assistance qualification](#qualify-same-node-assistance). If pressure already finished, retain its source archive and skip its execution too. The bridge checks for the reviewed scheduler change. Passing the same source directory twice or rebuilding the old controls with the new checkout cannot establish that change. The [decision log](decisions/large_item_assistance_decision.md) identifies each source and result.
 
 Use the [approved tier plan](../specs/parallel_execution.md#large-input-scheduling-and-admission) for this milestone. A setup without `tiers` selects the earlier single-policy protocol. It cannot use the new evidence. Require matching source digests and fresh preflights for both builds. Record physical free bytes on the run filesystem immediately after the full corpus is published. Reuse that measurement for the entire campaign.
 
@@ -210,7 +215,7 @@ The receipt directory must have exactly one matched result per requested case an
 
 ### Mixed placement and recovery
 
-Each mixed stage uses the same 32-API stratified sample and original IDs, with any supplemental tier recorded separately. Each node reserves 1,024 GiB for the designated GPU, 160 GiB for each other GPU and 96 GiB for the controller and overhead. On each node the designated GPU drains its large queue before it checks available memory again and opens ordinary slots. A low filesystem reserve stops new claims.
+Each mixed stage uses the same 32-API stratified sample and original IDs, with any supplemental tier recorded separately. Each node reserves 1,024 GiB for the designated GPU, 160 GiB for each other GPU and 96 GiB for the controller and overhead. The designated GPU checks memory again before opening ordinary slots when the large queue empties. The one-node reference runs without assistance. A low filesystem reserve stops new claims.
 
 ```bash
 mirage_cli pilot "$CFG" --stage node --name one-node --evidence "$SETUP/sweep.json"
@@ -221,7 +226,7 @@ MODEL="$SETUP/model.json"
 storage_args=()
 ```
 
-Inspect `storage.fits` and the per-item values in `storage.measurements.ordinary.writers`. When the projection fits, continue with the four-node pilot below. A failed projection blocks formal execution. If one ordinary API's extrapolated peak causes the shortfall, the approved full-input storage diagnostic can measure that API separately. Use the following commands **only for that failed model**. The API comes from the model. The diagnostic uses the measured concurrency on one GPU and runs both builds and all eight configurations over the API's entire corpus.
+Inspect `storage.fits` and the per-item values in `storage.measurements.ordinary.writers`. When the projection fits, proceed to assistance qualification below. A failed projection blocks formal execution. If one ordinary API's extrapolated peak causes the shortfall, the approved full-input storage diagnostic can measure that API separately. Use the following commands **only for that failed model**. The API comes from the model. The diagnostic uses the measured concurrency on one GPU and runs both builds and all eight configurations over the API's entire corpus.
 
 ```bash
 mirage_cli pilot "$CFG" --stage storage --name storage --evidence "$MODEL"
@@ -236,9 +241,50 @@ pilot_evidence --capacity-replays "$RECEIPTS" --node "$RUNS/one-node" \
 
 Keep the failed report and its independent diagnostic. Review `storage.supplement` for the initial projection, campaign identities, ordered source IDs, job windows, completion digests and allocated bytes. A file shared between completed items counts in full toward each writer's pre-sharing size. The revised peak includes every other API's projection and every measured sample floor. The retained-data estimate and reserve remain in effect. Keep passing the same `--storage` path to subsequent reports. The formal freeze reopens this history. The diagnostic contributes no placement, timing calibration, training state or research counts.
 
+### Qualify same-node assistance
+
+For the [reviewed change of scheduler](decisions/large_item_assistance_decision.md) retain the completed controls, replays, one-node history and storage diagnostic with their original preflights. Set `REFERENCE_SOURCES` to the extracted `src/mirage` directory of their verified source archive. Finish dependent work with the original checkout. Use the reviewed new checkout for the following steps. The new preflights must match the original workers, settings, Centaur revision, dependencies and compatibility results. Keep the same library and isolation flags in `runtime_args`.
+
+```bash
+: "${REFERENCE_SOURCES:?Set the verified original Mirage package directory}"
+test -f "$REFERENCE_SOURCES/cluster/scheduler.py"
+mkdir -p "$SETUP/assistance/environments"
+for v in 2.7.1 2.15.0; do
+    MIRAGE_LAUNCHER_PYTHON="$W/$v/bin/python" mirage_cli preflight --centaur-root "$CENTAUR" \
+        "${runtime_args[@]}" --apis "$SETUP/apis.txt" --output "$SETUP/assistance/environments/$v.json"
+done
+```
+
+Copy the tiered JSON to `$SETUP/assistance/tiered.json`. Change only `environments` to reference the two new absolute paths. Preserve the original corpus, API list, policy and output paths using absolute paths. Compare both source inventories. A missing proof or a change in research sources blocks this transition. The diagnostic may overlap independent work on the original checkout. Wait for each freeze and execution to finish before reading its results.
+
+```bash
+CFG="$SETUP/assistance/tiered.json"
+mirage_cli pilot "$CFG" --stage pressure --name pressure --workers-per-gpu 8
+sbatch "${mixed[@]}" scripts/nano4.sbatch "$RUNS/pressure"
+# After pressure, the original one-node run and any necessary storage diagnostic finish
+mirage_cli status "$RUNS/pressure"
+assistance_args=(--pressure "$RUNS/pressure" --reference-sources "$REFERENCE_SOURCES")
+```
+
+If the reporting code changed after pressure, keep the verified pressure package and both preflights. Repeat the two preflights in a fresh directory using the reviewed reporting checkout. Point a new tiered JSON at those records. Set `PRESSURE_SOURCES` to the verified pressure archive's extracted `src/mirage` directory and `REPORTING_CONFIG` to the new JSON path. Only the reviewed reporting changes in `cli.py`, `cluster/pilot.py` and `cluster/assistance.py` qualify. Check their diffs and all three source inventories before proceeding. Keep the existing arguments for unchanged sources.
+
+```bash
+if [[ -n ${PRESSURE_SOURCES:-} || -n ${REPORTING_CONFIG:-} ]]; then
+    CFG="${REPORTING_CONFIG:?Set the configuration with the new preflights}"
+    assistance_args+=(--pressure-sources "${PRESSURE_SOURCES:?Set the pressure package directory}" --current-config "$CFG")
+fi
+MODEL="$(dirname "$CFG")/qualified.json"
+pilot_evidence --capacity-replays "$RECEIPTS" --node "$RUNS/one-node" \
+    "${storage_args[@]}" "${assistance_args[@]}" --output "$MODEL"
+```
+
+Pressure uses the maximum original of each candidate in both builds under Centaur CO, plus small ordinary cases for the handoff. Verified heartbeat and phase gaps contribute to the corresponding tier’s timeout limits. Pressure contributes no research counts, placement timings or worker selection data. Check `assistance.eligible`, `assistance.pressure`, the new environment hashes and the space for eight concurrent large writers. A candidate needs both device calls, checkpoint writes and at most 384 GiB worker PSS per build. Require actual overlap involving both builds and a qualified API in the mixed sample. Other APIs stay on the designated step.
+
+The controller waits for all three ordinary steps to exit successfully and verifies completed items and released leases. It may then request one replacement step with 480 GiB on a released GPU. Both large steps use W=1 and 134 GiB per worker. The designated step keeps 1,024 GiB and the node retains 96 GiB for overhead. The assistant can take only an eligible, unopened head of the same node queue. Large resumptions stay on the designated step. Verify `submissions[].assistance` against the actual times, assignments, physical UUIDs and Slurm step allocations. Count reused devices once per time interval.
+
 ### Four-node repeat and controlled stop
 
-Use the model with the verified storage measurements when a diagnostic was required. Check that the remaining stages are the four-node repeat and recovery.
+Use the qualified model above with the verified storage measurements when a diagnostic was required. Require the assistance proof and a passing storage check. Check that only the four-node repeat and recovery remain.
 
 ```bash
 mirage_cli pilot "$CFG" --stage four --name four-nodes --evidence "$MODEL"
@@ -250,10 +296,10 @@ sbatch "${mixed[@]}" --array=0-3 --time="$STOP_WINDOW" scripts/nano4.sbatch "$RU
 sbatch "${mixed[@]}" --array=0-3 --exclude="$OLD_NODES" scripts/nano4.sbatch "$RUNS/recovery"
 # After both histories complete
 pilot_evidence --capacity-replays "$RECEIPTS" --node "$RUNS/one-node" "${storage_args[@]}" \
-    --four "$RUNS/four-nodes" --recovery "$RUNS/recovery" --output "$SETUP/verified.json"
+    "${assistance_args[@]}" --four "$RUNS/four-nodes" --recovery "$RUNS/recovery" --output "$SETUP/verified.json"
 ```
 
-The Slurm warning is requested 180 seconds before expiry. Recovery requires a recorded stop of an unfinished item in each tier and matching results after resumption on other physical hosts. Review all per-tier observed and censored gaps, job windows, physical UUIDs and handoffs. Independent leave-one-API-out fits must both be identifiable for B2 and jointly improve makespan without worsening imbalance. Otherwise the entire campaign uses B1. Missing calibration leaves the ETA unavailable. Zero-weight item startup is reported separately.
+Require observed assistance in each completed history and the same research signature as the original one-node run. Keep the new configuration and verified report together for formal preparation and resumption. The Slurm warning is requested 180 seconds before expiry. Recovery requires a recorded stop of an unfinished item in each tier and matching results after resumption on other physical hosts. Review all per-tier observed and censored gaps, job windows, physical UUIDs and handoffs. Independent leave-one-API-out fits must both be identifiable for B2 and jointly improve makespan without worsening imbalance. Otherwise the entire campaign uses B1. Missing calibration leaves the ETA unavailable. Zero-weight item startup is reported separately.
 
 Review `storage.measurements`, projected retained data, simultaneous copies, free space and the 10% reserve. The estimate uses measured filesystem blocks and counts verified hard links once. Host memory, disk and run time remain subject to unsampled outputs. Only an accepted report with no missing checks and sufficient current free space admits formal execution.
 
@@ -266,6 +312,11 @@ NODES=4
 formal=(manifest "$CFG" --formal --name milestone-01 --nodes "$NODES" \
     --evidence "$SETUP/verified.json")
 mirage_cli "${formal[@]}" --check-only
+```
+
+Stop here for a readiness review. Check the item count, resource estimates and remaining space. The following commands publish a new formal campaign and start GPU work only after launch approval.
+
+```bash
 mirage_cli "${formal[@]}"
 ROOT="$RUNS/milestone-01"
 MIRAGE_SUBMITTED_AT=$(date +%s) sbatch "${mixed[@]}" --array="0-$((NODES-1))" --time=48:00:00 \
