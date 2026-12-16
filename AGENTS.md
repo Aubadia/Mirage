@@ -117,6 +117,53 @@ Before declaring the task complete, verify all four items and record concrete ev
 
 Give commands, observed outcomes, and relevant paths or job IDs. Identify skipped or unavailable checks and their impact. Plans, prior reasoning, and expected behavior alone do not establish completion.
 
+## Git Commit Policy
+
+### Atomic Commits
+
+- Automatically create a Git commit whenever a small, logically complete unit of work is finished, without waiting for explicit user approval.
+- Do not postpone all commits until the entire task is completed.
+- Each commit must represent a single coherent change and be independently understandable and reviewable.
+- Separate unrelated changes into different commits.
+- Before committing, review the staged diff and run relevant tests or validation checks.
+- Do not commit incomplete implementations, temporary debugging code, obsolete experimental artifacts, or unrelated user changes.
+- Do not amend, squash, or rewrite existing commits unless explicitly requested.
+- Do not push commits to a remote repository unless explicitly requested.
+
+### Commit Message Convention
+
+All commit messages must follow the format:
+
+`<type>(<optional-scope>): <description>`
+
+Supported commit types:
+
+- `feat`: Introduce new functionality.
+- `fix`: Fix bugs or incorrect behavior.
+- `perf`: Improve performance or resource efficiency.
+- `refactor`: Restructure code without changing intended behavior.
+- `test`: Add or modify tests.
+- `docs`: Add or update documentation.
+- `style`: Apply formatting changes without affecting behavior.
+- `build`: Modify build systems or dependencies.
+- `ci`: Modify CI/CD configurations or workflows.
+- `chore`: Perform repository maintenance or housekeeping.
+- `revert`: Revert a previous commit.
+
+Commit messages must:
+
+- Be written in English.
+- Use the imperative mood.
+- Be concise, specific, and descriptive.
+- Avoid vague descriptions such as `update code`, `fix issues`, or `make improvements`.
+- Include a commit body when the motivation, design decision, or behavioral change requires additional explanation.
+
+### Commit Granularity
+
+For multi-step tasks, commit incrementally after each independently meaningful change. Do not combine implementation, optimization, testing, documentation, and repository cleanup into a single commit when they can be separated logically.
+
+At the end of each task, report the commits created, including their short commit hashes and commit messages, along with any uncommitted changes or outstanding validation issues.
+
 ## Development Workflow
 
 1. **Confirm specifications and scope.** Read the approved component specifications, shared interfaces, existing implementation, and tests. Identify the affected requirements and state the planned changes, files, and checks before editing. Obtain approval for scope expansion, including changes to shared contracts, dependencies, or repository configuration.
