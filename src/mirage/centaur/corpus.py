@@ -9,14 +9,14 @@ import os
 import platform
 import re
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from mirage.centaur import CENTAUR_REVISION, DEFAULT_INPUTS
 from mirage.contracts import TestCase, canonical, digest
 from mirage.storage.journal import atomic_json, atomic_write, file_sha
-from mirage.storage.wire import pack, sha, unpack
+from mirage.storage.wire import pack, read_verified, sha
 
 
 def validate_api(api: str) -> None:
@@ -197,7 +197,11 @@ def artifact(index: Path, row: Mapping[str, Any]) -> Path:
 
 
 def frozen_cases(
-    index: Path, api: str, indices: Sequence[int] | None = None
+    index: Path,
+    api: str,
+    indices: Sequence[int] | None = None,
+    *,
+    progress: Callable[[tuple[str, ...]], None] | None = None,
 ) -> Iterator[TestCase]:
     """Load each selected row once, preserving its portable identity and source order."""
     data = json.loads(index.read_bytes())
@@ -213,10 +217,12 @@ def frozen_cases(
             raise ValueError("invalid ordered source indices")
         row = rows[i]
         path = index.parent / row["file"]
-        data = path.read_bytes()
-        if sha(data) != row["sha256"]:
-            raise OSError(f"corrupt case {row['id']}")
-        case, source = unpack(data)
+
+        def advance(phase: str, n: int, source_index: int = i) -> None:
+            if progress:
+                progress(("corpus", api, str(source_index), phase, str(n)))
+
+        case, source = read_verified(path, row["sha256"], progress=advance)
         if (
             not isinstance(case, TestCase)
             or case.api != api

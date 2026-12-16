@@ -6,14 +6,18 @@ import base64
 import dataclasses
 import hashlib
 import importlib
+import io
 import json
 import math
+import mmap
+import re
 from bisect import bisect_left
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self, cast
 
 from mirage import contracts
 from mirage.contracts import TransformationType, canonical
@@ -27,7 +31,7 @@ class Unsupported:
     type_name: str
 
 
-def sha(data: bytes) -> str:
+def sha(data: bytes | memoryview) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
@@ -39,7 +43,7 @@ def _numpy() -> Any:
     return importlib.import_module("numpy")
 
 
-def _binary(data: bytes) -> str:
+def _binary(data: bytes | memoryview) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
@@ -71,8 +75,10 @@ class Encoder:
         *,
         compact: bool = False,
         streaming: bool = False,
+        _borrow: Callable[[memoryview], str] | None = None,
     ):
         self.put = put or _binary
+        self._borrow = sha if put is sha else _borrow
         self.compact = compact or streaming
         self.streaming = streaming
         self.objects: dict[int, int] = {}
@@ -81,6 +87,19 @@ class Encoder:
         self.storages: dict[tuple[str, int], int] = {}
         self.keep_alive: list[Any] = []
         self.ranges: dict[str, list[tuple[int, int]]] = {}
+
+    def _buffer(self, view: memoryview) -> str:
+        """Keep the heartbeat runnable during multi-GiB snapshots."""
+        if len(view) <= _BINARY_PAGE:
+            return self.put(view.tobytes())
+        if self._borrow is not None:
+            # Only internal consumers can use the buffer before the caller resumes.
+            return self._borrow(view.toreadonly())
+        # Public sinks may retain the result. Always give them immutable bytes.
+        with io.BytesIO() as stream:
+            for i in range(0, len(view), _BINARY_PAGE):
+                stream.write(view[i : i + _BINARY_PAGE])
+            return self.put(stream.getvalue())
 
     def _claim(self, device: str, start: int, size: int) -> None:
         """Distinct storage handles may still wrap the same external buffer.
@@ -126,7 +145,7 @@ class Encoder:
                 strided.factor(buf, desc, t.element_size()) if self.streaming else None
             )
             payload = (
-                self.put(buf.tobytes())
+                self._buffer(buf)
                 if dense is None
                 else ["strided", len(buf), self.put(dense)]
             )
@@ -170,7 +189,12 @@ class Encoder:
         if key not in self.storages:
             self._claim("cpu", root.ctypes.data, root.nbytes)
             self.storages[key] = len(self.storages)
-            data = self.put(root.tobytes(order="A"))
+            if root.nbytes <= _BINARY_PAGE:
+                data = self.put(root.tobytes(order="A"))
+            else:
+                # The root is C- or F-contiguous. Expose physical byte order
+                # without converting dtype, endian order or view offsets.
+                data = self._buffer(memoryview(root.ravel(order="K").view(np.uint8)))
         return [
             "array",
             oid,
@@ -315,6 +339,16 @@ class Decoder:
         self.objects: dict[int, Any] = {}
         self.storages: dict[int, Any] = {}
 
+    def _writable(self, key: str) -> bytearray:
+        raw = self.get(key)
+        if isinstance(raw, _Decoded):
+            return raw
+        return (
+            bytearray(raw)
+            if len(raw) <= _BINARY_PAGE
+            else _private_copy(memoryview(raw))
+        )
+
     def value(self, x: Any) -> Any:
         if not isinstance(x, list):
             return x
@@ -383,7 +417,8 @@ class Decoder:
         if tag == "complex":
             return complex(self.value(x[1]), self.value(x[2]))
         if tag == "bytes":
-            return self.get(x[1])
+            payload = self.get(x[1])
+            return bytes(payload) if isinstance(payload, _Decoded) else payload
         if tag == "ref":
             return self.objects[x[1]]
         if tag == "torch":
@@ -413,7 +448,7 @@ class Decoder:
                         element_type.itemsize,
                     )
                 else:
-                    raw = bytearray(self.get(payload))
+                    raw = self._writable(payload)
                 if raw:
                     t = torch.frombuffer(raw, dtype=torch.uint8)
                     if not self.cpu and device != "cpu":
@@ -449,7 +484,7 @@ class Decoder:
                     raise ValueError("object arrays unsupported")
                 if data is not None:
                     self.storages[sid] = np.frombuffer(
-                        bytearray(self.get(data)), dtype=np.uint8
+                        self._writable(data), dtype=np.uint8
                     )
                 result = np.ndarray(
                     shape,
@@ -473,14 +508,16 @@ def copy_inputs(value: Mapping[str, Any]) -> dict[str, Any]:
     """Copy a Centaur input group with private buffers and unchanged aliases."""
     buffers: dict[str, bytes] = {}
 
-    def put(data: bytes) -> str:
+    def put(data: bytes | memoryview) -> str:
         key = str(len(buffers))
-        buffers[key] = data
+        buffers[key] = (
+            cast(bytes, _private_copy(data)) if isinstance(data, memoryview) else data
+        )
         return key
 
     # The wire data model preserves repeated tensor objects and shared
     # storages. An in-process copy needs no JSON or base64 intermediate.
-    tree = Encoder(put).value(value)
+    tree = Encoder(put, _borrow=put).value(value)
     return Decoder(buffers.__getitem__).value(tree)
 
 
@@ -507,3 +544,161 @@ def unpack(
     if version != "mirage-data-v1":
         raise ValueError("unsupported data version")
     return Decoder(get, cpu=cpu).value(payload)
+
+
+# This is a multiple of three input bytes and four encoded characters.
+# A file remains the same portable JSON document, independent of page size.
+_BINARY_PAGE = 12 * 1024 * 1024
+_BUFFER_PREFIX = re.compile(
+    rb'\["(?:(?:array|tensor|tensor_external)",[0-9]+,[0-9]+|bytes"|scalar","[^"\\]*"),"$'
+)
+ByteProgress = Callable[[str, int], None]
+
+
+class _Segment(str):
+    """An internal tag in the encoder tree, distinct from ordinary user strings."""
+
+    data: bytes | memoryview
+
+    def __new__(cls, data: bytes | memoryview) -> Self:
+        result = super().__new__(cls, "")
+        result.data = data
+        return result
+
+
+def packed_sha(value: object, progress: ByteProgress | None = None) -> str:
+    """Hash exactly pack(value), avoiding one enormous base64 or JSON operation."""
+    large = False
+
+    def stage(raw: bytes | memoryview) -> str:
+        nonlocal large
+        if len(raw) <= _BINARY_PAGE:
+            return _binary(raw)
+        large = True
+        return _Segment(raw)
+
+    tree = ["mirage-data-v1", Encoder(stage, _borrow=stage).value(value)]
+    if not large:
+        return sha(canonical(tree).encode())
+    h = hashlib.sha256()
+    consumed = 0
+
+    def write(node: Any) -> None:
+        nonlocal consumed
+        if isinstance(node, _Segment):
+            h.update(b'"')
+            data = memoryview(node.data)
+            for offset in range(0, len(data), _BINARY_PAGE):
+                part = data[offset : offset + _BINARY_PAGE]
+                h.update(base64.b64encode(part))
+                consumed += len(part)
+                if progress and (
+                    offset + len(part) == len(data)
+                    or (offset // _BINARY_PAGE) % 32 == 31
+                ):
+                    progress("source_digest", consumed)
+            h.update(b'"')
+        elif isinstance(node, (tuple, list, dict)):
+            mapping = isinstance(node, dict)
+            h.update(b"{" if mapping else b"[")
+            for i, x in enumerate(node):
+                if i:
+                    h.update(b",")
+                if mapping:
+                    h.update(canonical(x).encode())
+                    h.update(b":")
+                    write(node[x])
+                else:
+                    write(x)
+            h.update(b"}" if mapping else b"]")
+        else:
+            h.update(canonical(node).encode())
+
+    write(tree)
+    return h.hexdigest()
+
+
+class _Decoded(bytearray):
+    """One fresh writable buffer, whose storage can pass directly to the decoder."""
+
+
+def _private_copy(view: memoryview) -> _Decoded:
+    result = _Decoded()
+    for i in range(0, len(view), _BINARY_PAGE):
+        result.extend(view[i : i + _BINARY_PAGE])
+    return result
+
+
+def read_verified(
+    path: Path, expected: str, *, progress: ByteProgress | None = None
+) -> Any:
+    """Check the exact file before decoding. Page only canonical binary fields.
+
+    Metadata, type restrictions, object references and stride reconstruction use
+    the normal decoder. The base64 alphabet cannot contain a quote or a backslash.
+    """
+    if path.stat().st_size <= _BINARY_PAGE:
+        data = path.read_bytes()
+        if sha(data) != expected:
+            raise OSError(f"corrupt case {path}")
+        return unpack(data)
+    with (
+        path.open("rb") as stream,
+        mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped,
+        memoryview(mapped) as view,
+    ):
+        return _verified_pages(mapped, view, expected, progress)
+
+
+def _verified_pages(
+    data: mmap.mmap, view: memoryview, expected: str, progress: ByteProgress | None
+) -> Any:
+    h = hashlib.sha256()
+    stride = 32 * _BINARY_PAGE
+    for offset in range(0, len(data), stride):
+        h.update(view[offset : offset + stride])
+        if progress:
+            progress("row_digest", min(offset + stride, len(data)))
+    if h.hexdigest() != expected:
+        raise OSError("corrupt case in mapped input")
+
+    # Only long runs immediately following a canonical *typed* buffer header
+    # are replaced. Quoted fragments in arbitrary metadata have escaped quotes.
+    ranges: dict[str, tuple[int, int]] = {}
+    pieces = []
+    last = 0
+    pos = 0
+    scan = 0
+    while scan < len(data):
+        end = data.find(b'"', scan, scan + _BINARY_PAGE)
+        if end < 0:
+            scan += _BINARY_PAGE
+            continue
+        if end - pos > _BINARY_PAGE and _BUFFER_PREFIX.search(
+            data[max(0, pos - 128) : pos]
+        ):
+            key = f"!mirage:{pos}"
+            ranges[key] = (pos, end)
+            pieces.extend((data[last:pos], key.encode()))
+            last = end
+        pos = scan = end + 1
+    if not ranges:
+        return unpack(data[:])
+    pieces.append(data[last:])
+
+    def get(key: str) -> bytes:
+        if key not in ranges:
+            return base64.b64decode(key, validate=True)
+        start, stop = ranges.pop(key)
+        result = _Decoded()
+        for idx in range(start, stop, _BINARY_PAGE):
+            bound = min(idx + _BINARY_PAGE, stop)
+            result.extend(base64.b64decode(view[idx:bound], validate=True))
+            if progress and (bound == stop or (bound - start) % stride == 0):
+                progress("decode", bound)
+        return cast(bytes, result)
+
+    result = unpack(b"".join(pieces), get)
+    if ranges:
+        raise ValueError("unconsumed frozen binary data")
+    return result

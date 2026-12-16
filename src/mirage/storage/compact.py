@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import struct
@@ -145,6 +146,8 @@ def decode_payload(data: bytes) -> bytes:
 # little repetition. The leading zero cannot start a zlib stream. Raw buffers
 # are addressed by the logical digest and never undergo format detection.
 _PLANES = b"\x00B8\x01"
+_ZERO_WORDS = b"\x00Z4\x01"
+_WORDS_PER_PAGE = 1 << 20
 _HEADER = struct.Struct(">4sI")
 _MIN_PLANES = 1 << 20
 _MAX_PLANES = 32 << 20
@@ -195,18 +198,57 @@ def _unpack_planes(data: bytes) -> bytes:
     return bytes(raw)
 
 
+def _pack_zero_words(data: bytes) -> bytes | None:
+    """Drop every second 32-bit word only if all its bits are zero."""
+    import numpy as np
+
+    pairs = np.frombuffer(data, dtype=np.uint32).reshape(-1, 2)
+    with io.BytesIO() as stream:
+        stream.write(_ZERO_WORDS)
+        for start in range(0, len(pairs), _WORDS_PER_PAGE):
+            page = pairs[start : start + _WORDS_PER_PAGE]
+            if np.count_nonzero(page[:, 1]):
+                # Even negative floating point zero must retain its sign.
+                return None
+            stream.write(np.ascontiguousarray(page[:, 0]).tobytes())
+        return stream.getvalue()
+
+
+def _unpack_zero_words(data: bytes) -> bytes:
+    """Derive the full length from the body, including for buffers above 4 GiB."""
+    import numpy as np
+
+    size = len(data) - len(_ZERO_WORDS)
+    if size <= 0 or size % 4:
+        raise OSError("invalid zero-word snapshot")
+    words = np.frombuffer(data, dtype=np.uint32, offset=len(_ZERO_WORDS))
+    page = np.zeros((min(len(words), _WORDS_PER_PAGE), 2), dtype=np.uint32)
+    with io.BytesIO() as stream:
+        for start in range(0, len(words), _WORDS_PER_PAGE):
+            src = words[start : start + _WORDS_PER_PAGE]
+            page[: len(src), 0] = src
+            stream.write(page[: len(src)].tobytes())
+        return stream.getvalue()
+
+
 def _encode(data: bytes, *, planes: bool = False) -> bytes:
     """Avoid a full compression pass for large, nearly incompressible buffers."""
     if len(data) > 256 * 1024:
         split = (
             planes and _MIN_PLANES <= len(data) <= _MAX_PLANES and len(data) % 8 == 0
         )
+        large = planes and len(data) > _MAX_PLANES and len(data) % 8 == 0
         mid = len(data) // 2
-        if split:
+        if split or large:
             mid -= mid % 8
         sample = data[:4096] + data[mid : mid + 4096] + data[-4096:]
-        if len(zlib.compress(sample, 1)) >= len(sample) * 0.9:
+        ratio = len(zlib.compress(sample, 1)) / len(sample)
+        if ratio >= 0.9:
             return _pack_planes(data, sample) if split else data
+        if large and ratio >= 0.5 and not any(any(sample[i::8]) for i in range(4, 8)):
+            packed = _pack_zero_words(data)
+            if packed is not None:
+                return packed
     encoded = zlib.compress(data, 1)
     return encoded if len(encoded) < len(data) else data
 
@@ -292,11 +334,12 @@ class Blobs:
             data = read_file(ref)
             if ref.endswith("/" + digest):
                 return data
-            data = (
-                _unpack_planes(data)
-                if data.startswith(_PLANES)
-                else zlib.decompress(data)
-            )
+            if data.startswith(_PLANES):
+                data = _unpack_planes(data)
+            elif data.startswith(_ZERO_WORDS):
+                data = _unpack_zero_words(data)
+            else:
+                data = zlib.decompress(data)
         else:
             log, start, size = ref
             if log in logs and not logs[log].closed:
