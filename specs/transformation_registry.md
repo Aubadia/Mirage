@@ -137,7 +137,7 @@ Each successful attempt has `failure=None` and one `ValidatedCandidate`. Use str
 
 Normal completion sets `interruption` to `None`. For interrupted paths use the matching cause, `resource_limit` or `environment`, and `unexpected` for crashes.
 
-- Checkpoint validated groups and replay data before the next branch. On interruption stop immediately. Keep surviving traces, including partial attempts. Set `trace_complete=False` for possible gaps. Only interruptions permit incomplete traces, and only an unobserved phase may be `None`.
+- Checkpoint validated groups and replay data before the next branch. On interruption stop immediately. Keep surviving traces, including partial attempts. Set `trace_complete=False` for possible gaps. Only interruptions permit incomplete traces. Allow `phase=None` only for an interruption in an unobserved phase.
 - Count the issued path even without surviving steps. Report only witnessed work. Send complete replayable groups through deduplication and API eligibility checks. The [Explorer](path_explorer.md#fr-3--report-result) excludes the entire interrupted path from learning.
 - Set `failed_step` to the zero-based **forward path index** of a known failing backward or forward operation, otherwise `None`. Classify exceptions by documented preconditions. Unsupported devices or shapes can be normal rejections. An unexpected `ValueError` can be a crash. A crash alone cannot establish a defect.
 - Retry infeasible candidates, incompatible alias mappings and rejected results on another available branch.
@@ -209,7 +209,7 @@ def execute_forward(
     ...
 ```
 
-Use `params[i]` at index `i` without regeneration. Record actual step outputs, including view and lazy flags. Finalize the API input group and inspect it once with the State Model for validation and reporting. Reuse the last step's snapshot if the candidate is unchanged. Otherwise retain both raw and final states.
+Use `params[i]` at index `i` without regeneration. Record actual step outputs, including view and lazy flags. Finalize the API input group and inspect it once with the State Model for validation and reporting. Reuse the last step's snapshot only when its output and the final candidate are the same object. Otherwise retain both raw and final states.
 
 ### FR-5 — Validate the result tensor
 
