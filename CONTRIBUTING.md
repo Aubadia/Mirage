@@ -13,12 +13,21 @@ This installs Mirage in editable mode for local development. Re-run the sync aft
 
 CI installs a non-editable copy of Mirage. To reproduce that environment locally, use `uv sync --locked --dev --no-editable` and re-sync after source changes. Run `uv sync --locked --dev` to return to editable development. [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 
+## Repository checks
+
+Enable the [Git hooks](.githooks/) once per clone with `git config --local core.hooksPath .githooks`. If you already use custom hooks, integrate the two commands into them instead. The hooks use Python 3 from PATH. Run `git hook run pre-commit` to check the index.
+
+- [Repository checks](scripts/repository_checks.py) validate Markdown specifications in `specs/component_name.md`, links to those specifications and nonempty `docs/decisions/TaskName_decision.md` logs. They reject local environment files except templates and known Mirage campaign and journal output names.
+- Use `type(scope): description` or `type: description`, for example `docs(agents): Explain decision logs`. The commit hook lists the accepted types on error. Git-generated merge subjects are exempt.
+- CI requires a new or updated decision log across each nonempty PR or main push and checks non-merge commit subjects. To check a branch locally, run `python3 scripts/repository_checks.py range "$(git merge-base origin/main HEAD)" HEAD`. Manual runs and initial pushes without a base check the committed tree only.
+
 ## Continuous integration
 
-The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual dispatch. GitHub runs the three jobs in parallel on Linux with Python 3.14 and the locked development dependencies. After syncing, run the same checks locally.
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual dispatch. GitHub runs the jobs in parallel on Linux. The Python project jobs use Python 3.14 and the locked development dependencies. After syncing, run the same checks locally.
 
 | Job | Commands |
 | --- | --- |
+| Repository checks | See [Repository checks](#repository-checks) |
 | Lint | `uv run --no-sync ruff check .` and `uv run --no-sync ruff format --check .` |
 | Static Analysis | `uv run --no-sync pyrefly check` |
 | Tests | `uv run --no-sync pytest tests --hypothesis-profile=ci --cov=mirage --cov-report=term-missing` |

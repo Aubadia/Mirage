@@ -23,12 +23,11 @@ Read [the architecture specification](specs/architecture.md) and the relevant co
 - For documentation and academic writing, preserve the original wording and organization of all unaffected sections.
 - If satisfying the request requires substantial changes beyond the original scope, explain why and obtain explicit approval before proceeding.
 - Before completing the task, inspect the diff and revert any unnecessary changes introduced by the current task. Preserve pre-existing user changes.
-- Record nontrivial assumptions, decisions, and deviations in the corresponding `[TaskName]_decision.md`.
 - Every changed line must have a clear justification directly related to the user's request.
 
 ## Decision Log
 
-For every user-requested implementation or modification, create and maintain `docs/decisions/[TaskName]_decision.md`. Replace [TaskName] with a descriptive task name. Start the log when work begins and update it as evidence, scope, and implementation change.
+Start a descriptive [decision log](CONTRIBUTING.md#repository-checks) for each task and update it as evidence, scope, and implementation change.
 
 - Separate explicit user requirements, inherited decisions (cite their source), and newly introduced assumptions or independent decisions.
 - Document all material assumptions, independent decisions, design changes, and deviations from the original requirements. For each decision explain the rationale, consequences, and affected components or workflows. Record what superseded a decision if it changed.
@@ -38,14 +37,14 @@ For every user-requested implementation or modification, create and maintain `do
 
 Spec-Anchored is a form of Spec-Driven Development (SDD) that uses the approved specifications as the shared source of truth for engineers and agents. Before development, agree on requirements, design, and expected behavior. During development, the agent implements the approved specifications while engineers review, make decisions, and verify the work. After development, keep the specifications and code in sync through reviewed changes.
 
-Maintain one specification per component in both Notion and the repository. Use the component name as the Notion page title and store the corresponding file directly under `specs/` as `specs/<component_name>.md`. Use lowercase names with underscores, as in [Path Explorer](specs/path_explorer.md). A specification may cover multiple implementation files.
+Maintain one specification per component in both Notion and the repository. Use the component name as the Notion page title. A specification may cover multiple implementation files.
 
 The headings **Requirements** and **Design** are optional. When either heading appears, interpret that section according to the corresponding definition below. If either or both headings are absent, read the specification as written. Do not flag a missing heading as a gap or require the content to be split into separate sections.
 
 - **Requirements** define the component's purpose, observable behavior, and acceptance criteria. Give functional requirements stable IDs such as `FR-1`. Document public interfaces with type annotations and docstrings, including preconditions, return values, and expected exceptions where applicable. Include relevant constraints, invariants, and an end-to-end example.
 - **Design** describes the technical approach and execution flow. Link design decisions to the applicable requirement IDs. Include data structures, algorithms, internal interfaces, and dependencies where they clarify the implementation.
 - **Humans author and approve specifications.** Agents may review human-authored drafts and flag gaps or inconsistencies.
-- **Before each implementation task**, verify that every affected component has a file at `specs/<component_name>.md`, that it has passed human review, and that it matches the approved specification in Notion. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
+- **Before each implementation task**, verify that every affected component has a specification in `specs/`, that it has passed human review, and that it matches the approved specification in Notion. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
 
 ## Development Workflow
 
@@ -99,7 +98,7 @@ Use stable names that describe the component or its behavior across code, public
   - They are not required for reproducibility, historical comparisons, regression testing, or future experiments.
 - Do not retain obsolete artifacts merely for archival purposes unless explicitly requested.
 - Before deletion, verify artifact dependencies and ensure that no active or pending experiment relies on them. If an artifact's future usefulness cannot be confidently determined, ask for clarification before deleting it.
-- Record all cleanup decisions in the corresponding `[TaskName]_decision.md`, including:
+- Record all cleanup decisions in the task decision log, including:
   - Which artifacts were removed.
   - Why they were considered obsolete or redundant.
   - How their lack of remaining dependencies was verified.
@@ -132,31 +131,7 @@ Give commands, observed outcomes, and relevant paths or job IDs. Identify skippe
 - Do not amend, squash, or rewrite existing commits unless explicitly requested.
 - Do not push commits to a remote repository unless explicitly requested.
 
-All commit messages must follow the format:
-
-`<type>(<optional-scope>): <description>`
-
-Supported commit types:
-
-- feat: Introduce new functionality.
-- fix: Fix bugs or incorrect behavior.
-- perf: Improve performance or resource efficiency.
-- refactor: Restructure code without changing intended behavior.
-- test: Add or modify tests.
-- docs: Add or update documentation.
-- style: Apply formatting changes without affecting behavior.
-- build: Modify build systems or dependencies.
-- ci: Modify CI/CD configurations or workflows.
-- chore: Perform repository maintenance or housekeeping.
-- revert: Revert a previous commit.
-
-Commit messages must:
-
-- Be written in English.
-- Use the imperative mood.
-- Be concise, specific, and descriptive.
-- Avoid vague descriptions such as update code, fix issues, or make improvements.
-- Include a commit body when the motivation, design decision, or behavioral change requires additional explanation.
+Use concise, specific English imperative subjects. Include a body when the motivation, design decision, or behavioral change requires explanation.
 
 For multi-step tasks, commit incrementally after each independently meaningful change. Do not combine implementation, optimization, testing, documentation, and repository cleanup into a single commit when they can be separated logically.
 
