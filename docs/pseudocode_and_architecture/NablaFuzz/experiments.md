@@ -39,17 +39,19 @@ python torch_adtest.py --api torch.abs --num 1 --db --dir ../output-ad/torch/uni
 父行程是批次腳本。它每次啟動一個執行單一 API 的子行程，等待結束後才繼續。下文以 `OUT` 表示這批結果的根目錄，預設為 `../output-ad/torch/union`。
 
 ```text
-對每個選中的 API：
-    開始計時，啟動 torch_adtest.py，傳入 API、嘗試次數和 OUT
-    若超過 800 秒：
-        將 API 名稱追加到 test-run-timeout.txt
-        將共用的 temp.py 複製到 run-timeout/<API>.py
-    否則若退出碼非零：
-        將 API 名稱追加到 test-run-crash.txt
-        追加標準輸出及錯誤輸出到 crash.log
-        將 temp.py 複製到 run-crash/<API>.py
-    否則印出子行程的標準輸出
-    將 API 名稱與經過秒數追加到 time.csv
+for api in selected APIs:
+    start timer
+    run torch_adtest.py with api, num and OUT, allowing 800 seconds
+    if the child process times out:
+        append api to test-run-timeout.txt
+        copy temp.py to run-timeout/<API>.py
+    else if the exit code is nonzero:
+        append api to test-run-crash.txt
+        append api, stdout and stderr to crash.log
+        copy temp.py to run-crash/<API>.py
+    else:
+        print the child's stdout
+    append api and elapsed seconds to time.csv
 ```
 
 800 秒是整個 API 的預算，涵蓋所有嘗試與二階檢查。`temp.py` 在每次執行生成程式前覆寫。若子行程在第一次覆寫前退出，這個檔可能仍屬於上一例，甚至不存在。父行程複製時沒有檢查檔案是否存在，複製失敗也可能中斷後續計時與批次。
@@ -104,15 +106,16 @@ OUT/
 先看一個假設結果。`torch.abs` 一階反向通過，前向與數值微分不一致，得到 `(PASS, ND_GRAD)`。程式會將同一份內容各寫入 `pass/` 和 `grad-nd/` 一次，並在 `all/` 寫兩次。這一例對 `log.csv` 的貢獻是 `PASS + 1`、`ND_GRAD + 1`，二階全部加零。
 
 ```text
-將結果轉成要記錄的分類：
-    單一結果 → 記一次
-    結果為 (REV_STATUS, FWD_STATUS) → 合併成 STATUS
-    兩個結果相同 → 記一次
-    其他組合 → 逐一記下非 SKIP 的結果
+LogResult(result):
+    if result is a single label: log it once
+    else if result = (REV_STATUS, FWD_STATUS): log STATUS once
+    else if both labels are identical: log the shared label once
+    else: log each label except SKIP
 
-每記一次：
-    該分類次數加一，若有對應目錄便寫入案例
-    若為一階，另寫一份到 all/
+log(label):
+    increment counts[label]
+    if label has a directory: write the case there
+    if this is a first-order test: also write the case to all/
 ```
 
 一階 `SKIP` 仍可計數並寫到 `all/`，沒有獨立 `skip/`。程式原本另有合併 `VALUE` 的分支，但條件重複了前一個 `STATUS` 判斷，所以 `REV_VALUE` 和 `FWD_VALUE` 同時出現時仍會分開記錄。

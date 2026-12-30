@@ -39,21 +39,23 @@ flowchart TD
 ## 主流程虛擬碼
 
 ```text
-對資料庫裡按名稱排序的每個目標 API，依序執行
-    啟動一個子行程，整個 API 共用 800 秒
-        讀取參數定義與這個 API 的全部呼叫紀錄
-        重複指定次數（預設 1,000）
-            隨機抽一筆紀錄，綁定並變異參數
-            產生函數 f 和輸入 x
-            一階結果 ← 檢查並記錄 f 在 x 的表現
-            若反向、前向最終都通過
-                沿用變異後的參數描述，重新產生函數與輸入
-                檢查並記錄這次的梯度函數
-        追加一階與二階分類次數
-    父行程記錄耗時，遇到逾時或異常退出時保留最後的程式片段
+for api in selected APIs sorted by name:
+    run one child process with an 800-second budget:
+        load argument definitions and all recorded calls for api
+        repeat num times (default 1,000):
+            record ← choose a random call
+            case ← bind and mutate the arguments in record
+            f, x ← generate code and inputs from case
+            result ← test and log f at x
+            if result = (PASS, PASS):
+                f, x ← regenerate code and inputs from the same case
+                test and log Grad(f, x) at x
+        append first-order and second-order counts
+    record elapsed time and save the last script on timeout or abnormal exit
 
-另行執行篩選腳本
-    只讀一階與二階的兩種導數差異，逐檔重建函數與輸入並分類
+run the filter separately:
+    for each case in grad-rev-fwd or grad-nd at either order:
+        rebuild f and x, then classify the case
 ```
 
 ## 跟一筆 `torch.abs` 走一遍

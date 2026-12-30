@@ -34,27 +34,34 @@ flowchart TD
 ```
 
 ```text
-判定(f, x)：
-    基準 ← 直接呼叫(f, x)
-    若基準錯誤含內部斷言失敗，回傳 DIRECT_CRASH
-    最多再直接呼叫 9 次，每次都和基準比較：
-        若成敗不同，或允許同位置 NaN 後仍不相等，回傳 RANDOM
-        若改成不允許同位置 NaN 才不相等，回傳 NAN
+Test(f, x):
+    base ← DirectInv(f, x)
+    if base reports an internal assertion failure: return DIRECT_CRASH
+    repeat 9 times:
+        run ← DirectInv(f, x)
+        if run.status ≠ base.status: return RANDOM
+        if values differ even when matching NaNs count as equal: return RANDOM
+        if values differ when matching NaNs count as unequal: return NAN
 
-    分別執行反向和前向，對每一路依序取第一個符合的分類：
-        與基準成敗不同且錯誤不在允許清單 → 該方向的 STATUS
-        內部斷言失敗 → 該方向的 CRASH
-        其餘執行失敗 → SKIP
-        與基準函數值不同 → 該方向的 VALUE
-        其餘 → PASS
+    for mode in [REV, FWD]:
+        run ← invoke f at x in mode
+        result[mode] ← first matching label:
+            status differs from base and error is not allowed → mode_STATUS
+            internal assertion failure                        → mode_CRASH
+            any other failure                                 → SKIP
+            value differs from base                           → mode_VALUE
+            otherwise                                         → PASS
 
-    若兩路都 PASS 且兩份 J 不相等，回傳 REV_FWD_GRAD
-    對每條仍為 PASS 的路，分別做數值檢查：
-        通過 → 保持 PASS
-        內部斷言失敗 → ND_CRASH
-        允許的錯誤 → SKIP
-        其他失敗 → 錯誤文字含 Jacobian 時記 ND_GRAD，否則記 ND_FAIL
-    回傳 (反向結果, 前向結果)
+    if both modes pass and their Jacobians differ: return REV_FWD_GRAD
+    for each mode still marked PASS:
+        check ← NDCheck(f, x, mode)
+        result[mode] ← first matching label:
+            check succeeded            → PASS
+            internal assertion failure → ND_CRASH
+            allowed error              → SKIP
+            error contains "Jacobian"  → ND_GRAD
+            otherwise                  → ND_FAIL
+    return (result[REV], result[FWD])
 ```
 
 例如反向不支援某種操作而被略過，前向仍可能接受數值檢查。兩份 `J` 若已直接互相矛盾，測試到此結束，這一例不再做數值檢查。
@@ -70,15 +77,19 @@ flowchart TD
 **二階導數**描述一階導數如何隨輸入改變。只有一階回傳完整的 `(PASS, PASS)` 才會進入這一步。程式沿用同一份變異後的 API 描述，再生成一次程式和輸入，重新抽取用來決定隨機數序列的起始值（隨機種子），因此兩階的實際輸入值可能不同。
 
 ```text
-建立梯度函數(f, 新輸入)：
-    先跑一次 f，為每個輸出建立同形狀的固定權重（上下界都設成 1）
-    定義 g(x)：
-        取 f(x) 中可求導的輸出
-        用固定權重把輸出合成一個求導目標
-        對 x 求梯度，保留計算步驟以便再次求導，移除沒有梯度的項目
-    回傳 g
+Grad(f, new_inputs):
+    outputs ← f(new_inputs)
+    weights ← fixed tensors of ones matching the output shapes
 
-二階結果 ← 判定(建立梯度函數(f, 新輸入), 新輸入)
+    function g(x):
+        y ← differentiable outputs of f(x)
+        gradients ← differentiate the weighted sum of y with respect to x
+                    while retaining the computation for further differentiation
+        return gradients with missing entries removed
+
+    return g
+
+second_order_result ← Test(Grad(f, new_inputs), new_inputs)
 ```
 
 以實數函數 `f(x) = x²` 為例，一階比較得到的導數應是 `2x`，二階改測 `g(x) = 2x`，期待導數為 `2`。對多輸出函數，這條路徑檢查固定權重組合後的梯度，不能推論它已分別驗證每個輸出的所有二階偏導。
@@ -92,19 +103,25 @@ flowchart TD
 另行啟動的篩選器只讀兩種差異：反向和前向不一致（`grad-rev-fwd`），以及自動微分與數值檢查不一致（`grad-nd`）。一階、二階各有這兩個目錄。篩選器按照以下順序取第一個符合的結果。
 
 ```text
-篩選(f, x, 來源目錄)：
-    重跑反向和前向
-    若兩路各自都拿不到梯度或含 NaN，回傳 NaN
-    若兩路都有梯度且僅一側含 NaN，回傳 NaN-error
+Filter(f, x, source_dir):
+    rev ← RevInv(f, x)
+    fwd ← FwdInv(f, x)
+    if each gradient is either missing or contains NaN: return "NaN"
+    if both gradients exist and only one contains NaN: return "NaN-error"
 
-    若來自 grad-nd，將輸入升精度後重算函數值
-    否則優先用反向的函數值，缺少時用前向的值
-    若有輸出精度低於任一輸入，回傳 Precision
+    if source_dir is grad-nd:
+        x ← raise the precision of x
+        output ← f(x)
+    else:
+        output ← rev.value if available, otherwise fwd.value
+    if any output has lower precision than any input: return "Precision"
 
-    計算輸入 x 的函數值和數值偏導矩陣
-    最多抽 5 個鄰近點，每個元素獨立加上 −0.0001 到 0.0001 的均勻擾動
-        若函數值或數值偏導矩陣與 x 處的結果相差太多，回傳 Non-Diff
-    回傳 Pass
+    value, J ← f(x) and its numerical Jacobian
+    repeat 5 times:
+        x' ← add independent uniform noise in [−0.0001, 0.0001] to each element of x
+        if f(x') is not close to value: return "Non-Diff"
+        if the numerical Jacobian at x' is not close to J: return "Non-Diff"
+    return "Pass"
 ```
 
 函數值仍用絕對誤差 `0.1`、相對誤差 `0.001`。鄰近點的偏導矩陣比較用位置參數傳入 `torch.allclose`，實際變成絕對誤差 `0.001`、相對誤差 `0.1`。`Non-Diff` 表示附近觀測不穩定，這個抽樣檢查無法證明數學上不可微。

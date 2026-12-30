@@ -50,20 +50,28 @@ flowchart TD
 ```
 
 ```text
-準備案例(API, 紀錄)：
-    將張量描述、單一數值和容器轉成可修改的參數物件
-    按 api_args 綁定位置與具名參數，張量方法的第一格留給 _input_tensor
-    若開啟變異且有 n 個欄位：
-        從 1 到 n 均勻抽一個輪數
-        每輪從所有欄位重抽一個 k：
-            以 20% 機率對原物件做型別變異
-            另以 20% 機率嘗試借值：
-                用 signature 把位置換成參數名稱
-                依 similarity.probs 選來源 API，查出同名參數的位置
-                從含該名稱或位置的紀錄隨機抽一筆，優先取具名值
-                若成功，替換 args[k] 並跳到下一輪
-            對原物件做值變異
-    依綁定結果生成程式
+PrepareCase(api, record):
+    args ← convert tensor descriptions, scalars and containers to mutable objects
+    bind positional and named arguments using api_args
+    reserve the first slot for _input_tensor on tensor methods
+
+    n ← number of fields in args
+    if mutation is enabled and n > 0:
+        rounds ← choose an integer uniformly from 1 to n
+        repeat rounds times:
+            k ← choose a random key from args
+            with probability 20%:
+                mutate the type of args[k] in place
+            independently, with probability 20%:
+                name ← resolve k using signature
+                source ← sample an API using similarity.probs
+                find the position of name in source
+                sample a call containing name or that position
+                if a value was found:
+                    replace args[k] with the new argument, preferring the named value
+                    continue
+            mutate the value of args[k] in place
+    generate code from the bound arguments
 ```
 
 - **值變異。** 數字可能改用預設候選或加一個 −4 到 3 的整數，布林值反轉，容器逐項處理。張量改的是隨機填值的上下界。
