@@ -180,8 +180,8 @@ carry across primaries.
 4. Yield whole groups via `variants` in path and attempt order. Bind each
    `Variant` to its primary, all slots and `(path, attempt_index)`. Loading
    snapshots on demand must not affect reports or records. The adapter
-   schedules each eligible group once without an output cap. Exclusions
-   leave discovery counts unchanged.
+   checks API preconditions and schedules every eligible group once
+   without an output cap. Log exclusion reasons without changing discovery counts.
 5. On feedback failure after commit, recover `ObservationError.retained`,
    set `strategy_error` and stop exploration. Otherwise leave it `None`.
 
