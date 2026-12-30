@@ -27,28 +27,21 @@ Keep the [imported PyTorch code](../baseline/NablaFuzz/README.md) at
 unchanged. See the [paper](https://arxiv.org/abs/2302.04351) and
 [entry points](../docs/pseudocode_and_architecture/NablaFuzz/README.md).
 
-## FR-1 — Native baseline and compatibility
+## FR-1 — Native baseline comparison
 
-Use CPU only. The [batch driver](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_test.py#L83-L144)
+Compare each baseline **w/o Mirage** and **w/ Mirage** in its own native
+environment. Within each pair, keep the baseline revision, framework build,
+Python, libraries, hardware and numerical settings identical.
+
+For NablaFuzz, use **PyTorch 1.11.0 CPU** with [upstream dependencies](../baseline/NablaFuzz/requirements.txt)
+in both runs. The [batch driver](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_test.py#L83-L144)
 starts one process per API without forwarding the device option.
-A **port** adapts NablaFuzz to changed library interfaces.
 
-| PyTorch build | Purpose |
-| --- | --- |
-| 1.11.0 CPU | Validate the untouched tool with [upstream dependencies](../baseline/NablaFuzz/requirements.txt). |
-| 2.15.0 CPU | Compare both workflows on the same reviewed port, Python, libraries, hardware and numerical settings. |
-
-Within each build, run identical successful and failing cases with and
-without the observing adapter, disabling Mirage mutations. Match inputs,
-calls, outputs, derivatives, exceptions, early exits, both orders' labels
-and filter decisions. Never pool builds or compare across versions.
-
-Record the port revision, patch, environment and deviations. Check imports,
-generated names across Python scopes, AD helpers and removal of
-`check_sparse_nnz` from [NDCheck](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/helper_torch.py#L323-L345).
-Verify ordinary tensors. Report unsupported sparse tensors (storing only
-selected elements) and argument errors separately from derivative failures.
-Formal runs require reviewed port changes and zero unexplained differences.
+Before formal runs, verify that the adapter with Mirage disabled matches
+untouched NablaFuzz on identical successful and failing cases. Require zero
+unexplained differences in inputs, calls, outputs, derivatives, exceptions,
+early exits, both orders' labels and filter decisions. Report unsupported
+inputs and argument errors separately from derivative failures.
 
 ## FR-2 — Generation and native execution
 
@@ -244,11 +237,13 @@ randomness so mutants cannot affect later sources. Record IDs and pairing gaps.
 
 ### End-to-end comparison
 
-Compare the native port alone with the port testing originals and
-[Guided](#search-configurations) mutants with both RO checks. Run both
-independently on **every API** with identical logging and NablaFuzz
-generation. For each source, the integrated run finishes all eligible
-primaries in order using the shallow budget. Retain native second-order draws.
+Run both configurations independently on **every API** with identical
+NablaFuzz generation, native checks, second-order draw rules and logging.
+
+- **w/o Mirage** — Run NablaFuzz on the original sources.
+- **w/ Mirage** — Also run NablaFuzz on [Guided](#search-configurations)
+  mutants and apply both RO checks. Finish each source's eligible primaries
+  in order using the shallow budget.
 
 Both sides allow up to **1,000 attempts and 800 seconds per API and seed**,
 including initialization and generation. Report unfinished work.
@@ -364,7 +359,7 @@ modes and five passes. Replay without regeneration or search.
 
 | Requirement | Evidence for acceptance |
 | --- | --- |
-| FR-1–2 | Check each build against native results on crashes, unstable repeats, NaNs, skips and numerical failures. Verify the two-pass gate, second program and four filter directories. |
+| FR-1–2 | Verify both runs use the same PyTorch 1.11.0 CPU build. With Mirage disabled, match native results on crashes, unstable repeats, NaNs, skips and numerical failures. Verify the two-pass gate, second program and four filter directories. |
 | FR-3–4 | Check all ten fresh direct calls, derivative calls, perturbations and filter calls. Forced copying at entry records layout loss. Failed injection leaves bindings and the next case intact. |
 | FR-4–5 | Test repeated inputs, shared views, deferred flags and multiple outputs. Retain valid reverse evidence for zero stride despite unavailable checks. Enabling RO adds no calls. |
 | FR-2, FR-5 | Mismatched or one-sided second-order inputs retain native findings without mutation credit. |
