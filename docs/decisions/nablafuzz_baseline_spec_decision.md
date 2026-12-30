@@ -59,6 +59,32 @@ use. No runner, CLI implementation, dependency change or experiment is in scope.
   tensor tolerances for comparable finite entries to isolate the new
   comparison dimension. This may miss small differences.
 
+## Baseline design decisions
+
+- [NablaFuzz](../../specs/nabla_fuzz.md) defines the proposed
+  `NablaFuzzAdapter` and connects `torch_test.py`, `torch_adtest.py`,
+  `helper_torch.py`, `gradcheck.py` and `torch-diff-filter.py`. Native
+  outputs and derivatives suffice for comparison. Extra executions would
+  change cost and introduce different derivative inputs. Keep all native
+  checks, including the separately generated second-order program.
+- In the CPU slice probe, cloning converted stride 2 and offset 1 to
+  stride 1 and offset 0. Reconstruct the selected group on fresh storage
+  after copying and before differentiation. Check every relevant call
+  at entry. Replacing arguments at the target can discard the direction
+  being differentiated or a numerical perturbation. Exclude lost layouts
+  per observation. This can narrow the population supporting a comparison.
+- Use the native 800-second API limit for the timed comparison. Apply the
+  shallow budget to that integration and record sources left untested.
+  Measure filtering separately and include it in total cost. Reserve
+  source-first scheduling and deeper searches for controlled attribution.
+  Results derived from a shared run cannot establish independent runtimes.
+- Use consecutive seeds 42–46. Choose the first distinct controlled inputs
+  in generator order and round each API's 5% deep allocation half up.
+  Small APIs may have no deep cases. Report the resulting coverage. Freeze
+  the strategy sample by size and AD support before comparing outcomes.
+  The pilot must still set the group sizes, safety limits and analysis
+  budgets. The 2.15.0 port needs independent validation.
+
 ## Verification
 
 The existing environment lacked pytest. `uv run --no-sync pytest tests`
