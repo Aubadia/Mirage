@@ -2,32 +2,7 @@
 
 ## Project Scope
 
-Mirage is a **software testing research project**. It studies whether deep learning frameworks produce consistent outputs and gradients when tensor representations change but logical values stay the same. The research focuses on numerical correctness, test coverage and reproducibility. Cybersecurity research and attacks on other people or their systems are outside the project's scope.
-
-### What a test does
-
-For example, a test calls `torch.matmul(x, w)` with a contiguous matrix `x` of shape `(2, 3)` and stride `(3, 1)`. It then calls the same function with a matrix that has the same entries and shape but stride `(1, 2)`, keeping `w` unchanged. The test verifies the actual inputs at the call boundary and compares the products and, when applicable, the gradients with respect to both matrices.
-
-The [milestone](specs/milestone.md) uses Centaur's saved test cases and two complementary comparisons. Centaur compares CPU and CUDA results. Mirage compares tensor representations on the same device. Each comparison stays within one PyTorch build.
-
-### Terminology used in the code and specifications
-
-| Term | Meaning in Mirage |
-| --- | --- |
-| Target API | A framework function or method executed inside a test worker, such as `torch.matmul`. |
-| Probe and reachability | The test program's `probe` function calls the API. Execution evidence shows whether the call occurred and which tensors reached it. |
-| Fuzzing and mutation | Generate or vary test inputs. A representation mutation changes properties such as strides, storage offsets or view layout while preserving logical values and required aliases. |
-| Path and coverage | A path is an ordered sequence of tensor transformations. Coverage counts the operations and combinations actually observed during construction and forward execution. |
-| Oracle | A comparison rule for recorded outputs, gradients or execution outcomes. |
-| Crash and replay | Record a failed test execution and its context. Replay reconstructs a selected case from saved inputs and parameters in a compatible environment. |
-
-### Execution boundaries
-
-Run tests on local fixtures or authorized compute resources. Slurm schedules workers on allocated CPUs and GPUs. Keep generated programs isolated, enforce resource limits and restrict their access to the test inputs and files they need. Keep credentials and unrelated data outside the test environment.
-
-Record a discrepancy as a suspect until reproduction and review establish its cause. Distinguish framework behavior from invalid inputs, unsupported operations, numerical variation, integration errors and resource failures. A worker exit alone cannot establish a framework defect.
-
-### Component responsibilities
+Mirage is a research framework for testing deep learning framework correctness across tensor representations. Its three core components have distinct responsibilities.
 
 | Component | Responsibility |
 | --- | --- |
