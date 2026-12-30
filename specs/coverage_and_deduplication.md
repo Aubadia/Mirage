@@ -1,12 +1,12 @@
 # Coverage and Deduplication
 
-One `CoverageTracker` serves one original case, device and primary tensor. It answers three questions independently. Has this ordered path been tried? Which transformations were reached during construction and forward execution? Does the validated primary have a new representation key or class?
+One `CoverageTracker` per original case, device and primary tracks ordered paths, construction and forward visits, and novelty of validated representation keys and classes separately.
 
 ## Requirements
 
 ### FR-0 — Coverage requirements
 
-Use the [shared contracts](architecture.md#shared-contracts). A `Path` is a nonempty tuple of distinct transformations in forward order. Parameters, retries and failures belong to the [execution record](transformation_registry.md#fr-1--execute-path). They do not create new path identities.
+Under the [shared contracts](architecture.md#shared-contracts), a `Path` is a nonempty tuple of distinct transformations in forward order. Parameters, retries and failures in the [execution record](transformation_registry.md#fr-1--execute-path) do not change path identity.
 
 ```python
 from collections.abc import Sequence
@@ -27,7 +27,7 @@ CoverageRequirement = (
 | `("pair", a, b)` | Both were reached in that branch and phase. Sort by enum value, irrespective of execution order. |
 | `("edge", a, b)` | An observed execution of `b` immediately followed `a` in that phase. Require adjacent path indices in that phase's direction. |
 
-For `k` allowed transformations and effective maximum `m`, each phase has `k` possible nodes when `m >= 1`, otherwise zero. It has `k(k−1)/2` pairs and `k(k−1)` edges when `m >= 2`, otherwise zero. Include transformations inapplicable to this particular tensor. At `k = 40` and `m = 5` this gives 40 nodes, 780 pairs and 1,560 edges, or 2,380 requirements per phase. These measure transformation usage. Keep tensor diversity in the representation counts.
+For `k` allowed transformations and effective maximum `m`, each phase has `k` nodes if `m >= 1` and `k(k−1)/2` pairs and `k(k−1)` edges if `m >= 2`. Otherwise the respective counts are zero. Include inapplicable types. At `k = 40` and `m = 5`, 40 nodes, 780 pairs and 1,560 edges give 2,380 requirements per phase. Count representation diversity separately.
 
 ### FR-1 — Path deduplication
 
@@ -76,22 +76,26 @@ class CoverageTracker:
         ...
 ```
 
-**D1 — Recording evidence.** Validate the entire result before committing. Require an allowed distinct path within the effective limit, matching termination and interruption fields, and valid zero-based forward indices. Check phase order, backward descent, forward ascent, shared prefixes, actual branch charges, parameters and failures. Reject forward work after an incomplete preimage. Require a one-to-one ordered match between successful attempts and candidate indices, including their final states and parameters. Each must have every step in both directions, passed group validation and a primary key different from the original. With `trace_complete=False` allow a missing tail after the last witnessed step, including an empty trace. A retained success still needs complete evidence. Unobserved work after an interruption gets no credit.
+**D1 — Recording evidence.** Before committing, validate the entire result.
 
-For each attempt, map the recorded backward indices to operation names in the recorded order and do the same independently for the forward indices. Form node, pair and directed edge sets **before** taking the union across attempts. An inherited backward prefix is part of that branch's actual ancestry. Count the original work only once in costs. Never concatenate two traces, infer the other direction or fill a gap using `failed_step`. A missing index cannot establish an edge across it. Preparation, alias reconstruction, inspection and validation add no transformation visits.
+- Require an allowed path of distinct types within the length limit and consistent termination and interruption fields. Check zero-based forward indices, phase order, backward descent, forward ascent, shared prefixes, branch charges, parameters and failures. Reject forward work on incomplete preimages.
+- Match successes one-to-one with ordered candidate indices, final states and parameters. Each requires all steps in both directions, group validation and a changed primary key.
+- With `trace_complete=False`, allow a missing tail or empty trace. Credit only observed work. Retained successes still require complete evidence.
 
-- **Attempted** is the union of evidenced requirements across all reported attempts, including failures and crashes.
-- **Succeeded** is the union across **all** validated branches, including duplicate keys and validated branches preceding an interruption. Later API eligibility and Oracle results do not change search coverage.
-- Charge one path slot per result. `branches_used` counts actual one-step backward constructions. `forward_calls` counts entered transformation `apply` calls across attempts, including failing calls. For `trace_complete=False` label these costs and any affected aggregates as observed lower bounds. Count the issued path even when both observed costs are zero.
-- Stage the per-candidate decisions in FR-2 against a temporary copy of the seen sets. Publish both phases, path identity, counters and novelty together. A malformed last candidate invalidates the entire write.
+Map recorded indices to operations in execution order. Build node, pair and edge sets **per attempt and phase** before taking unions. Include inherited backward prefixes in each branch but charge their work once. Never join traces, infer another direction, bridge gaps or infer visits from `failed_step`. Preparation, alias reconstruction, inspection and validation add no visits.
 
-**D1 — Counting unseen paths.** Maintain counts by length, by ordered suffix and by canonical transformation set. Each committed path increments one counter per suffix length and one for its set. For a fixed suffix of size `d`, subtract the matching recorded count from the number of possible distinct prefixes.
+- **Attempted** includes all evidenced visits, even failures and crashes.
+- **Succeeded** includes all validated branches, even duplicate keys and successes before interruption. API eligibility and Oracle results do not affect either count.
+- Charge one path per result even at zero cost. `branches_used` counts one-step backward constructions and `forward_calls` counts entered `apply` calls across attempts, including failures. With `trace_complete=False`, report both and affected aggregates as lower bounds.
+- Stage FR-2 decisions on temporary seen sets. Publish both phases, path identity, counters and novelty together. Any malformed candidate invalidates the entire write.
+
+**D1 — Counting unseen paths.** Track counts by length, ordered suffix and canonical set. Each committed path increments one counter per suffix length and one for its set. For a suffix of size `d`, subtract seen paths from possible distinct prefixes.
 
 $$
 N(L,s)=\frac{(k-d)!}{(k-L)!}-\operatorname{seen}(L,s).
 $$
 
-For an exact target of size `L` subtract its recorded count from `L!`. Use integer counts. The tracker can answer queries without enumerating or storing all possible paths.
+For an exact target of size `L`, subtract its count from `L!`. Integer counts suffice without enumerating or storing all paths.
 
 ### FR-2 — Representation deduplication
 
@@ -131,7 +135,7 @@ def representation_class(state: RepresentationState) -> RepresentationClass:
     ...
 ```
 
-**D2 — Representation key.** Use the following ordered tuple. Format `dtype`, `device` and `layout` with `str`. All other entries retain their state values, including an explicit `"undetermined"` for uncertain internal overlap.
+**D2 — Representation key.** Use this ordered tuple. Apply `str` to `dtype`, `device` and `layout`. Keep other values unchanged, including `"undetermined"` overlap.
 
 ```python
 (
@@ -153,9 +157,9 @@ def representation_class(state: RepresentationState) -> RepresentationClass:
 )
 ```
 
-The key focuses on layout and view properties. Keep storage capacity, pointer alignments, relationships, `requires_grad`, `is_leaf` and `grad_fn_type` in the state for evidence. Storage size depends on the backing allocation. Alignments can depend on allocator choices. Relationships and `requires_grad` have separate validation rules. Autograd history alone cannot make a mutation new.
+Keep storage capacity, pointer alignments, relationships, `requires_grad`, `is_leaf` and `grad_fn_type` as evidence outside the key. Allocation and autograd history alone cannot establish novelty. Validate relationships and `requires_grad` separately.
 
-**D2 — Hash format.** `"mirage-repr-v1"` identifies the initial serialization of the representation key. It is a literal inside the hash input, associated with this field list and encoding. The pre-publication draft and its edits belong to the same initial specification. Only a later incompatible change to a **published** key or encoding requires a new format tag. Save the format with the experiment and compare only like formats.
+**D2 — Hash format.** Include the literal `"mirage-repr-v1"` in the hash input for this field list and encoding. Only incompatible changes after publication require a new tag. Save the format per experiment and compare like formats only.
 
 ```python
 import hashlib
@@ -170,9 +174,12 @@ payload = json.dumps(
 digest = hashlib.sha256(payload).hexdigest()
 ```
 
-Semantic equality uses tuple equality. The tracker may index by digest and compare keys within a bucket. `is_new` is true exactly when the primary key has never been registered. Evaluate candidates in `attempt_index` order against the original and all earlier registrations, including earlier candidates on the same path. Record the class independently, then insert both key and class before processing the next candidate. For a new key retain its complete group and replay data even when its class is known. For a duplicate retain the path, attempt and key evidence and link to the first occurrence. Keep no second variant or replay payload. A path producing only duplicates still succeeds.
+Compare tuples for equality, even within digest buckets. In `attempt_index` order, set `is_new` only for keys absent from the original and all earlier registrations, including on this path. Check class novelty independently. Insert both before the next candidate.
 
-**D2 — Representation class.** Use this tuple in order. Its fields depend only on the key.
+- New key, even in a known class — retain the complete group and replay data.
+- Duplicate — keep path, attempt, key and a link to the first occurrence without another variant or replay payload. A duplicate-only path still succeeds.
+
+**D2 — Representation class.** Derive this ordered tuple solely from the key.
 
 | Component | Definition |
 | --- | --- |
@@ -183,7 +190,7 @@ Semantic equality uses tuple equality. The tracker may index by digest and compa
 | Lazy bits | `(is_conj, is_neg)` |
 | Shape kind | `scalar` for rank zero, `empty` for any zero extent, otherwise `regular`. |
 
-A tensor that is contiguous in multiple formats takes the first matching label. An equal key always implies an equal class. The original input registers both before exploration but contributes zero to each reported diversity count. Only the primary participates in these counts.
+Equal keys imply equal classes. Register the original primary's key and class before search. Neither contributes to diversity. Count only the primary.
 
 ### FR-3 — Coverage report
 
@@ -259,11 +266,11 @@ class CoverageTracker:  # continued
         ...
 ```
 
-**D3 — Aggregation.** For each phase and kind divide attempted and succeeded by that phase's possible count. Publish all twelve ratios with counts. All zero denominators give N/A. For an empty input both phases have zero possible requirements.
+**D3 — Aggregation.** Report counts and all twelve ratios. For each phase and kind divide attempted and succeeded by possible requirements. Use N/A for zero denominators, including both phases on empty input.
 
-- `paths_attempted = len(per_path)`, and `paths_succeeded` counts rows with `valid_candidates > 0` independently of termination. Report each termination count and preserve individual attempt failures in execution evidence.
-- For each row, `valid_candidates = new_keys + duplicate_keys` and `0 <= new_classes <= new_keys`. Sum row counts for all totals, including `unique_representations = sum(new_keys)` and `unique_classes = sum(new_classes)`. Include retained results before interruptions. A skipped posterior update does not undo discovery.
-- `unique_representations / paths_attempted` measures keys per path and can exceed one. Record elapsed time separately so it never influences deterministic search.
+- `paths_attempted = len(per_path)`. Count rows with `valid_candidates > 0` toward `paths_succeeded` regardless of termination. Report termination counts and retain attempt failures.
+- Per row, `valid_candidates = new_keys + duplicate_keys` and `0 <= new_classes <= new_keys`. Sum rows for totals, including `unique_representations = sum(new_keys)` and `unique_classes = sum(new_classes)`. Retain discoveries before interruption even without a posterior update.
+- `unique_representations / paths_attempted` can exceed one. Record elapsed time separately from deterministic search.
 
 ## Invariants
 
@@ -282,8 +289,12 @@ Take a fresh primary with `max_length=2` and allowed types `NARROW` (N), `TRANSP
 | N → T | T → N | N → T | 1 | 0 | 1 | 1 |
 | T → N | N → T | T → N | 1 | 1 | 0 | 0 |
 
-The first row yields two keys per path. Start 0 fails validation and contributes no duplicate. The final row repeats a previously retained key in this fixture. Overall, three of four paths succeed, four candidates validate and three keys in two new classes remain. Construction attempts 3/3 nodes and succeeds on 2/3. Forward attempts and succeeds on 2/3. Both phases attempt and succeed on 1/3 pairs and 2/6 edges. E remains available for forward guidance.
+Start 0 fails validation without counting as a duplicate. The last row repeats a retained key. Three of four paths succeed, yielding four validated candidates and three keys in two new classes. Construction attempts 3/3 nodes and succeeds on 2/3. Forward attempts and succeeds on 2/3. Both phases attempt and succeed on 1/3 pairs and 2/6 edges. E remains available for forward guidance.
 
-For FR-2, two snapshots differing only in `is_leaf` and `grad_fn_type` yield the same key, digest and class. Changing a positive offset from 3 to 6 changes the key but preserves the class when all other fields are fixed. A changed `requires_grad` also leaves the key unchanged and fails the Registry’s separate semantic check.
+For FR-2, changing only `is_leaf` and `grad_fn_type` preserves key, digest and class. Changing only the positive offset from 3 to 6 changes the key but preserves the class. Changing `requires_grad` preserves the key but fails Registry validation.
 
-**Additional acceptance cases.** On a fresh tracker with `max_length=3`, a single forward failure at index 1 of `(N, T, E)` counts N, T and N → T together with their unordered pair. E receives no forward credit. Two retries with forward evidence `[N]` and `[N, T]` cannot create N → N or T → E. A validation failure after complete execution grants attempted coverage for both phases and no success. A rejected second report leaves all totals unchanged. A lost worker with no surviving trace adds one attempted path, zero confirmed successes and no transformation visits. Mark both costs as lower bounds and omit the learning update.
+**Additional acceptance cases.** Use a fresh tracker with `max_length=3`.
+
+- A forward failure at index 1 of `(N, T, E)` credits N, T, their pair and N → T only. Retries `[N]` and `[N, T]` cannot create N → N or T → E.
+- Failed validation after full execution grants attempts in both phases without success. Rejecting a second report leaves totals unchanged.
+- A lost worker without a trace adds one attempted path, zero confirmed successes and no visits. Mark both costs as lower bounds and skip learning.
