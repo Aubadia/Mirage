@@ -1,41 +1,34 @@
 # Representation Mutation Engine
 
-Review draft. The engine takes the inputs to one function under test (the
-target API) and returns equal-valued inputs with different representations.
-A representation describes how a tensor's elements are stored and
-interpreted. The engine never invokes the target.
+Review draft. The engine changes a tensor's **representation** (how values
+are stored and interpreted) while preserving its logical values. It never
+calls the function under test (the target API).
 
 ## Terms
 
-- A **slot** names a tensor occurrence by its argument path. A **primary**
-  is the one tensor selected for change. Its **storage group** includes
-  every input sharing its backing memory. Two slots alias when they refer
-  to the same object or share memory. A view interprets existing storage
-  with a specified starting position (offset) and steps between elements
-  (strides).
-- A **path** is an ordered sequence of distinct transformations. An
-  **attempt** records one branch of parameter choices. Reverse construction
-  finds a starting tensor (the preimage) on which the forward operations
-  produce the desired values. [Registry](transformation_registry.md#fr-1--execute-path)
-  defines paths, parameters and attempt records.
+- A **slot** locates a tensor in the arguments. The **primary** is the
+  tensor selected for change. Its **storage group** includes every input
+  sharing its memory. Slots **alias** when they share an object or storage.
+  A **view** specifies a starting offset and steps between elements (strides).
+- A **path** orders distinct transformations. An **attempt** tries one
+  branch of parameter choices. The [Registry](transformation_registry.md#fr-1--execute-path)
+  works backward to find a starting tensor (preimage) that produces the
+  desired values when the path runs forward.
 - A [key](coverage_and_deduplication.md#fr-2--representation-deduplication)
   identifies a concrete representation. A class groups keys with common
   properties. The coverage tracker counts operations reached, successful
   candidates and discoveries separately.
-- The **adapter** connects a testing tool to the engine. One **item** is
-  an independent run of a configuration on one API with a fixed random
-  seed. Its worker is the process executing it. Random samples paths
-  uniformly. Greedy chooses uncovered pairs. Bandit learns from previously
-  observed classes, pooling outcomes by the last steps (suffix) of a path.
-  [Path Explorer](path_explorer.md) defines these strategies and the
-  guidance records explaining how coverage affected a choice.
+- The **adapter** connects the engine to a testing tool. A **worker**
+  runs one configuration, API and random seed (an **item**).
+  [Path Explorer](path_explorer.md) defines Random (uniform sampling),
+  Greedy (uncovered pairs) and Bandit (learning from paths with common
+  final steps, or suffixes).
 
 ## FR-1 — Mutation interface
 
-Snapshot means a copy of saved state that later work cannot change.
-Quarantine means disabling further use of a strategy after a failed
-update. The annotations use the [shared contracts](architecture.md#shared-contracts).
-A tensor path is a slot name. A transformation path is a search decision.
+A **snapshot** is an immutable state copy. **Quarantine** disables a
+strategy after a failed update. In the [shared contracts](architecture.md#shared-contracts),
+`TensorPath` identifies a slot and `Path` orders transformations.
 
 ```python
 from collections.abc import Iterable, Mapping
@@ -140,24 +133,57 @@ class Engine:
         ...
 ```
 
-Use the [Explorer settings](path_explorer.md#fr-0--search-space-and-budgets). Pass the experiment's maximum length explicitly. The Explorer default is 3. Both accept 1 through 5, capped by vocabulary size, with effective length 1 for scalars and 0 for empty tensors. Require positive integer budgets and a positive `paths_per_target` when set. Reject unknown strategies or suffix modes. Random requires `guided=False`. Greedy (PAIRWISE) and Bandit require `guided=True`. Only Greedy delegates ordering and may use `paths_per_target`. Only the Bandit tie-breaker reads `coverage_guidance`.
+Apply [Explorer limits](path_explorer.md#fr-0--search-space-and-budgets).
+Pass `max_length` explicitly (engine default 5, Explorer default 3).
+Reject unknown strategies or suffix modes. Set `guided=False` for Random
+and `guided=True` for Greedy (PAIRWISE) and Bandit. Only Greedy delegates
+ordering and accepts a positive integer `paths_per_target`. Only Bandit
+uses `coverage_guidance` to break ties.
 
 ## FR-2 — Slot and group identity
 
-The adapter records each path as a JSON array, an ordered list of strings and integers.
+Record every tensor slot in positional, keyword and inner-call arguments,
+including repeats. Visit sequences in order and mappings in canonical key
+order. Save reversible paths as arrays of strings and integers, e.g.
+`["args",0]` and `["kwargs","other"]`. Use compact JSON for [State Model](tensor_representation_state_model.md#fr-1--representation-state-inspection)
+and Registry names.
 
-Traverse the materialized positional, keyword and, where present, inner-call arguments. Save the path to every tensor, including repeated objects, e.g. `("args", 0)` and `("kwargs", "other")`. Use compact JSON encoding for the string names in the [State Model](tensor_representation_state_model.md#fr-1--representation-state-inspection) and Registry. Save the reversible mapping. Use a stable traversal order, with sequence positions in order and mapping keys in canonical order. Exclude ambiguous or unresolvable bindings with evidence.
-
-Select each distinct eligible tensor object once as primary per case and device. Its first slot names it. Repeated occurrences bind to the same replacement. Distinct views sharing storage can each be primary in separate searches. Reconstruct the whole same-dtype, same-device storage group, preserving the [logical byte partition](tensor_representation_state_model.md#preserving-relationships-fr-1) whenever there are multiple distinct objects. A group containing only one object, even if repeated, may change internal overlap when the API permits it. Reject mixed dtypes, unproven alias relations or infeasible reconstructions. Preserve all unrelated arguments. Record exclusions separately from issued paths.
+Select each eligible object once per case and device, named by its first
+slot. Distinct views can each be primary. Reconstruct the whole group
+under the [sharing rules](tensor_representation_state_model.md#preserving-relationships-fr-1),
+leaving unrelated arguments intact. Only a single distinct object may
+change internal overlap, subject to API preconditions. Record ambiguous or
+unresolved slots, mixed types or devices, uncertain aliases and infeasible
+reconstructions as exclusions with evidence, separately from issued paths.
 
 ## FR-3 — Search and retention
 
-Start a fresh tracker and budgets for every primary and device. A worker's strategy may carry compatible observations across primaries as defined by the [Explorer](path_explorer.md#fr-1--generate-target). Construct each worker's `Engine(strategy_seed=config.seed)` once with the run-wide seed. The adapter derives `primary_seed` from `[config.seed, case.api, case.corpus_id, device, primary]` using the [Explorer encoding](path_explorer.md#d1--proposal-and-randomness-fr-0-fr-1). It passes `dataclasses.replace(config, seed=primary_seed)` to `Engine.mutate`. The Engine forwards that invocation's `seed` to `PathExplorer` without reseeding the strategy. Save both seeds and their coordinates. The corpus ID identifies the exact generated program and input, including its source and generation index.
+Create `Engine(strategy_seed=config.seed)` once per worker. Reset tracker
+and budgets per primary and device. Only [compatible strategy observations](path_explorer.md#fr-1--generate-target)
+carry across primaries.
 
-1. Issue at most `path_budget` distinct ordered paths. For each, pass the same `parameter_budget` to the Explorer and [Registry](transformation_registry.md#search-and-execution-trace-fr-1-to-fr-5). Each one-step reverse construction costs one unit, including rejected calls. Shared ancestry costs once. Testing an empty parameter list costs zero.
-2. Continue deterministic depth-first backtracking after **each** accepted or rejected branch. Finish a complete tuple that spent the last unit. Accept at most one validated group per tuple. Each `ExecutionResult` contains the attempts, ordered `ValidatedCandidate` records, branch cost and a termination reason independent of success.
-3. [Commit the path once](path_explorer.md#d3--committing-results-fr-3). Test novelty per candidate in attempt order, using the Registry's inspected state. Save the first occurrence of each non-original key, including new keys in known classes. Map each later duplicate’s `(path, attempt_index)` to the first occurrence in `duplicate_of` and save its attempt evidence. Keep prior replayable groups on interruption. Exclude interrupted paths from model updates.
-4. Expose the groups in path and attempt order via `variants`. Each `Variant` names the primary, binds **all** slots in its storage group and references the corresponding `(path, attempt_index)` record. An implementation may store snapshots outside memory and load them on demand. Reports and records are independent of iterator consumption. If feedback fails after commit, recover `ObservationError.retained`, set `strategy_error` and end exploration with the committed groups intact. Otherwise `strategy_error` is `None`. The adapter checks API preconditions and schedules every qualifying group once. Log exclusions without changing discovery counts. There is no output count limit.
+1. Derive `primary_seed` from `[config.seed, case.api, case.corpus_id, device, primary]`
+   using [Explorer encoding](path_explorer.md#d1--proposal-and-randomness-fr-0-fr-1).
+   The corpus ID identifies the exact program, input, source and draw.
+   Save both seeds and coordinates. The adapter passes
+   `dataclasses.replace(config, seed=primary_seed)` to `Engine.mutate`.
+   Forward this seed to `PathExplorer` without reseeding the strategy.
+2. Issue up to `path_budget` distinct paths. Give the Explorer and
+   [Registry](transformation_registry.md#search-and-execution-trace-fr-1-to-fr-5)
+   the same `parameter_budget` per path. Follow the Registry's depth-first
+   search and branch accounting, including after success. Each `ExecutionResult`
+   lists attempts, ordered `ValidatedCandidate` records, cost and termination reason.
+3. [Commit each path once](path_explorer.md#d3--committing-results-fr-3).
+   From inspected candidate states retain the first occurrence of every
+   non-original key, even in known classes. Map later `(path, attempt_index)`
+   pairs to the first in `duplicate_of` and keep their attempts.
+4. Yield whole groups via `variants` in path and attempt order. Bind each
+   `Variant` to its primary, all slots and `(path, attempt_index)`. Loading
+   snapshots on demand must not affect reports or records. The adapter
+   schedules each eligible group once without an output cap. Exclusions
+   leave discovery counts unchanged.
+5. On feedback failure after commit, recover `ObservationError.retained`,
+   set `strategy_error` and stop exploration. Otherwise leave it `None`.
 
 ## Example
 
@@ -169,25 +195,26 @@ Start with `torch.arange(6, dtype=torch.float32).reshape(2, 3)`. For a single `N
 | 1 | 3 | New | New | Yes |
 | 2 | 6 | New | Already observed at start 1 | Yes |
 
-Three backward choices and three forward applications produce two valid groups, two new keys and one new class. A subsequent path repeating offset 3 with the same key adds execution evidence and one duplicate. Its class still belongs to that path's observation.
+Three backward choices and three forward applications yield two keys in
+one new class. Repeating the key at offset 3 on another path counts as a
+duplicate and still contributes its class to that path.
 
 ## FR-4 — Reconstruction and recovery
 
-A **recipe** is the saved data for constructing one accepted group again.
-Follow [direct replay](transformation_registry.md#direct-replay-fr-1-fr-4-fr-5).
-Bind the record to the source, device, primary, path, attempt and key.
-Keep the chosen parameters, backing storage or instructions for rebuilding
-it, peer descriptors and flags for delayed sign or conjugation. Never search
-for a different placement on failure. Recheck all values, states and aliases.
+A **recipe** reconstructs a validated group by [direct replay](transformation_registry.md#direct-replay-fr-1-fr-4-fr-5).
+Bind it to the source, device, primary, path, attempt and key. Keep parameters,
+storage or reconstruction instructions, peer descriptors and delayed sign
+or conjugation flags. Recheck values, states and aliases without searching
+for an alternative placement.
 
-Before backtracking, preserve validated groups and their recipes in the
-active recovery record. Finish a primary by committing its report, pending
-recipes and matching strategy snapshot together, including a zero-result
-search. On interruption use only surviving evidence, charge each issued
-path once and exclude the interrupted path from learning. Restore the
-previous snapshot and consume committed observations in order exactly once.
-A failed strategy update leaves no usable new snapshot. Dispatch the saved
-eligible groups, then mark the remaining search incomplete.
+- Before backtracking, save each validated group and recipe. Commit the
+  primary's report, pending recipes and strategy snapshot together, even
+  for an empty result.
+- On interruption, retain surviving evidence and charge each issued path
+  once. Restore the previous snapshot and apply committed observations once
+  in order, excluding interrupted paths from learning.
+- A failed update produces no usable snapshot. Dispatch saved eligible
+  groups and mark remaining work incomplete.
 
 Yield is the number of new keys divided by paths issued. Report it as unavailable when no path runs.
 
@@ -201,13 +228,13 @@ evidence for interrupted searches and selected reproductions.
 
 | Requirement | Scenario and expected observation |
 | --- | --- |
-| FR-1 | Generic maximum length 3 and experiment length 5 both enforce the upper bound 5. Scalars cap at 1, empty tensors issue no paths. Reject 0 or 6 as configured lengths, nonpositive budgets and invalid target caps. No eligible slots yield no mutations. |
-| FR-3 | One three-choice `NARROW` path produces offsets 3 and 6, two retained keys, one new class, one report and yield 2. The latest report is available without internal access, even after an empty search. |
-| FR-3 | Duplicate a key within a path and on a second path. Preserve only the first group and its replay record. Count both duplicates and keep all attempts. A later branch cannot change the first snapshot. Retain the same key independently for a second primary. Start a fresh tracker on a second device. |
-| FR-3 | Empty reverse choices cost zero branches. Rejected constructions cost one. Two complete length-two tuples sharing one reverse choice cost three branches. A final unit completing a tuple permits validation. A truncated preimage grants no forward coverage. |
-| FR-3 | Fail at forward index 1 of a length-three path. Only the first two forward operations, their pair and directed edge count as attempted. Rejected branches grant no success. Repeated attempts never create transitions across branches. Verify all twelve [coverage ratios](coverage_and_deduplication.md#fr-3--coverage-report) and mark zero totals as unavailable. |
-| FR-3 | Crash after the first validated group. Keep its success, novelty and replay evidence, record the crash separately and leave strategy counts unchanged. Repeat for environment and resource interruptions. Normal budget exhaustion learns the complete observed set, including empty. |
-| FR-3 | Loss of all step evidence charges one path, marks observed costs as lower bounds and leaves learning unchanged. An error during strategy feedback preserves the committed groups without a second report. |
-| FR-2 | Repeated references to a single object remain identical even when an allowed `EXPAND` introduces internal overlap. Distinct shared views preserve the per-element byte partition. Reject a split, merge or unknown alias. Preserve independent inputs and the actual representation at invocation. |
-| FR-4 | Replay the saved group including peers and lazy flags with the exact concrete parameters. Verify stored states and aliases. No new proposal, parameter search or fallback mapping is permitted. |
-| FR-4 | Recover both a zero-result primary and one with two pending groups. The next proposal matches uninterrupted search. Reject a changed configuration or a quarantined snapshot. |
+| FR-1 | Check both length defaults, scalar cap 1 and no paths for empty tensors. Reject lengths 0 and 6, nonpositive budgets and invalid target caps. No eligible slots yield no mutations. |
+| FR-3 | Expect one report with yield 2 in the [example](#example). Expose the latest report even after an empty search. |
+| FR-3 | Duplicate a key on the same and another path. Keep the first group and recipe unchanged, both duplicate links and all attempts. Retain the key independently for another primary or device. |
+| FR-3 | Empty choices cost zero, rejected calls one. Two length-two tuples sharing one choice cost three. Validate a tuple completed on the final unit. An incomplete preimage earns no forward coverage. |
+| FR-3 | Fail at forward index 1 of three. Count only the first two operations, their pair and directed edge as attempted. No success for rejected branches or transitions across retries. Check all twelve [coverage ratios](coverage_and_deduplication.md#fr-3--coverage-report), including unavailable zero totals. |
+| FR-3 | Crash, environment or resource interruption after one validated group preserves success, novelty and replay evidence. Record the interruption without learning. Normal exhaustion learns even an empty set. |
+| FR-3 | With no surviving steps, charge one path, mark costs as lower bounds and leave learning unchanged. Feedback errors preserve committed groups without a second report. |
+| FR-2 | An allowed `EXPAND` preserves repeated object identity. Preserve distinct views' logical byte partition and independent inputs at invocation. Reject split, merged or unknown aliases. |
+| FR-4 | Replay exact parameters, peers and lazy flags. Verify states and aliases without new proposals, search or fallback. |
+| FR-4 | Recover an empty search and a search with two pending groups. Match the next uninterrupted proposal. Reject changed settings or quarantined snapshots. |

@@ -1,26 +1,19 @@
 # Oracle
 
-Review draft. An **oracle** decides whether observations satisfy an expected
-property. A tensor's **representation** describes how its values are stored
-and interpreted. The Representation Oracle (RO) checks whether changing
-representation preserves a function's values and derivatives when its
-contract requires that invariance.
+Review draft. A **representation** is how a tensor stores and interprets
+values. The **Representation Oracle (RO)** checks whether a change in
+representation preserves outputs and derivatives when the function requires it.
 
 ## Observations
 
-The **reference** is an observed execution on equivalent input. The
-**mutant** uses the same logical values with a different representation.
-The **adapter** connects the testing tool to Mirage and records what
-actually reached the target function (API). A **slot** is the path to an
-input or output within its argument or result structure.
-
-Automatic differentiation (AD) computes derivatives by following the
-operations of a program. Forward mode propagates changes from inputs to
-outputs. Reverse mode propagates sensitivities from outputs to inputs.
-The **Jacobian** collects the partial derivatives of each output element
-with respect to each input element. One block belongs to one output slot
-and one input slot. A **snapshot** is an immutable copy of the observed
-values and metadata.
+- The **reference** and **mutant** are observed executions with identical
+  logical inputs and different representations.
+- The **adapter** records what reached the target function (API). A **slot**
+  locates an input or output. A **snapshot** freezes values and metadata.
+- **Automatic differentiation (AD)** propagates changes from inputs to
+  outputs in forward mode and sensitivities in the opposite direction in
+  reverse mode. A **Jacobian** contains the partial derivatives of outputs
+  with respect to inputs, with one block per output and input slot pair.
 
 ## FR-1 — Comparison interface
 
@@ -90,19 +83,18 @@ class RepresentationOracle:
         ...
 ```
 
-The adapter saves the program and source identity, settings, initial random
-state, observation structure, slot maps and contributing call IDs alongside
-each snapshot. A slot map points every occurrence of the same object to its
-first slot. Preserve repeated arguments and independent variables sharing
-memory. Never differentiate through their construction. Capture a legitimate
-`None` return explicitly. A missing snapshot means no observation.
+Save the program, source ID, settings, initial random state, observation
+structure, slot maps and call IDs with each snapshot. Map repeated objects
+to their first slot. Keep distinct variables independent even when they
+share storage. Never differentiate through construction. Record an actual
+`None` return explicitly to distinguish it from a missing observation.
 
 ## FR-2 — Pair selection and execution
 
-1. Prefer an already observed contiguous reference (adjacent elements in
-   standard logical order). Otherwise use a qualified original with a
-   different [key](coverage_and_deduplication.md#fr-2--representation-deduplication).
-   Record which was used. Never invoke the API for a missing reference.
+1. Prefer an observed contiguous reference (adjacent elements in logical
+   order). Otherwise use a qualified original with a different
+   [key](coverage_and_deduplication.md#fr-2--representation-deduplication).
+   Record the choice.
 2. Require the same program, exact framework build, device, mode, derivative
    order, non-tensor arguments, logical values, shapes, element types,
    required sharing, gradient policy, random choices and settings. Check the
@@ -110,81 +102,71 @@ memory. Never differentiate through their construction. Capture a legitimate
    derivative computation. Require a verified representation change at the
    target. Skip representation-dependent semantics, invalid domains,
    uncontrolled randomness, lost representations and incomplete executions.
-3. **RO-Value** compares output against output within each of direct, reverse
-   and forward modes. **RO-Jacobian** compares first derivatives within each
-   of reverse and forward modes. Retain all five decisions independently.
-   A pending operation stays pending. A terminal failure skips only the
-   comparisons lacking evidence. Keep exceptions and crashes for review.
-4. Align blocks by output slot and input slot in logical index order, using
-   the producer's actual ordering. Reverse mode may enumerate outputs first
-   and forward mode inputs first. Never zip two unlabelled lists across modes.
-   For complex values require matching component semantics. Skip ambiguous
-   coordinates, missing blocks and empty derivative sets. Preserve observed
-   unused inputs separately from zero derivatives. Where a producer has
-   already converted absence to zero, make no claim about usage.
+3. Keep five independent decisions. **RO-Value** compares outputs within
+   direct, reverse and forward modes. **RO-Jacobian** compares first
+   derivatives within reverse and forward modes. Wait for pending results.
+   On terminal failure retain exceptions and crashes, skipping only checks
+   without evidence.
+4. Align blocks by slot pair and logical index. Reverse mode may list
+   outputs first and forward mode inputs first. Skip ambiguous coordinates,
+   incompatible complex components, missing blocks and empty derivative sets.
+   Distinguish unused inputs from zero derivatives only when the producer
+   preserves that distinction.
 
-Save the tool's original classification separately. Additional reproduction
-or numerical analysis is a separate investigation with its own cost. The
-oracle adds **zero target calls and zero derivative calculations**.
+The RO never invokes the API or computes derivatives, even for a missing
+reference. Keep native classifications separate and charge reproduction
+and numerical investigation independently.
 
 ## FR-3 — Numerical decisions
 
-The adapter validates input equality exactly. For comparable observations
-require matching structure, leaf type, shape and element type before any
-numeric comparison. An unexpected structural difference is a mismatch.
-Ignore output strides and offsets. Compare integers and Booleans exactly.
-For real values use the tool's finite-value comparison with the mutant as
-actual and the reference as expected. Compare complex components separately.
-For NablaFuzz tensors use its [comparison function](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/classes/torch_library.py#L152-L246)
-with no type conversion. Record the absolute tolerance `atol = 0.1` and
-relative tolerance `rtol = 0.001` on both sides of the experiment. A finite
-element agrees when its absolute error is at most
-`atol + rtol * abs(reference)`. Preserve native scalar rules in native results.
+Check input equality exactly. For outputs and derivatives, flag mismatched
+structure, leaf type, shape or element type. Ignore output strides and offsets.
+Compare integers and Booleans exactly and complex components separately.
 
-Classify elements before applying finite tolerances. NaN denotes an undefined
-numeric result and Inf denotes infinity. Track non-finite counts even on a pass.
+For finite reals use the tool's comparison against the reference. For
+[NablaFuzz tensors](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/classes/torch_library.py#L152-L246),
+avoid type conversion and record `atol = 0.1` and `rtol = 0.001` on both
+sides. Preserve native scalar rules in native results.
+
+Classify each element before applying tolerances. Count NaNs (undefined
+values) and infinities (Inf) even on passes.
 
 | Corresponding elements | Decision |
 | --- | --- |
-| Both finite | Pass within tolerance, otherwise mismatch |
+| Both finite | Pass when `abs(mutant - reference) <= atol + rtol * abs(reference)`, otherwise mismatch |
 | One finite, one NaN or Inf | High-priority mismatch |
 | Two NaNs, or infinities with the same sign | Agreement at this position |
 | NaN versus infinity, or opposite infinities | Mismatch |
 
-Different non-finite positions must be detected even when counts agree.
-A matching NaN cannot mask a finite error elsewhere. Report coordinates and
-difference categories. Pass only when every required observation agrees.
+Report differing coordinates and categories. Only pass if every required
+element agrees, even when non-finite counts match.
 
 ## FR-4 — Review and attribution
 
 A **suspect** is an unexplained, applicable discrepancy awaiting verification.
 A **false positive** is a reported discrepancy shown to be expected behavior.
-Record raw differences, precondition failures, unsupported cases, unstable
-results, unresolved evidence and confirmed defects separately. Unknown
-backend support needs review. Never infer overflow from a non-finite value
-alone. Repeat under matched conditions and, where applicable, check an
-analytic derivative, a higher-precision computation or independent numerical
-differences. Record the evidence and cost of each decision. A filter pass
-alone cannot confirm a defect.
+Track raw differences, precondition failures, unsupported cases, instability,
+unresolved evidence and confirmed defects separately. Review unknown backend
+support. Non-finite values alone cannot establish overflow.
 
-A **signature** groups similar symptoms by API, element type, representation
-properties, affected coordinates and error pattern. Keep the first occurrence,
-representative evidence, counts and every detecting mode and check.
-Preserve a separate representative for a
-different signature. Only merge confirmed findings on evidence of a shared
-cause. One API can have several causes and one cause can span APIs. Keep
-known rediscoveries separate from new defects. Audit a reproducible sample of
-passes, exclusions and grouped repeats for missed distinctions.
+Reproduce under matched conditions. Where applicable, verify analytically,
+at higher precision or by independent numerical differences. Record evidence
+and cost per decision. Passing a filter cannot confirm a defect.
+
+A **signature** groups symptoms by API, element type, representation
+properties, coordinates and error pattern. Keep one representative per
+signature, first occurrence, counts and all detecting modes and checks.
+Merge findings only for a verified shared cause, even across APIs. Separate
+rediscoveries from new defects. Audit a reproducible sample of passes,
+exclusions and grouped repeats.
 
 ## Example and acceptance criteria
 
-For a real input `[1, 2]`, squaring produces `[1, 4]` and a diagonal Jacobian
-with entries 2 and 4. Compare a contiguous input with the same values taken
-at every second position in another storage. Both modes must agree at both
-coordinates. In a test fixture, change only the mutant derivative at the
-second coordinate from 4 to 8 in **both** modes. Each side's AD modes agree
-internally. RO-Value passes and both RO-Jacobian comparisons flag the change.
-Count one symptom with two sources. This fixture tests the comparator.
+Square `[1, 2]` as a contiguous tensor and as a stride-two view.
+Both AD modes should return `[1, 4]` with diagonal Jacobian entries 2 and 4.
+In the comparator fixture, change only the mutant's second diagonal entry from 4
+to 8 in both captured Jacobians. RO-Value passes. Both RO-Jacobian checks
+flag one symptom with two detection sources.
 
 | Requirement | Check |
 | --- | --- |
