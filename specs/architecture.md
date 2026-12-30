@@ -1,6 +1,6 @@
 # Mirage Architecture
 
-Mirage asks whether a target API behaves consistently when its inputs keep their logical values but change their tensor representation. The four figures follow one case from test generation to the calls inside the mutation engine.
+Mirage tests whether changing a tensor's representation while preserving logical values changes API behavior.
 
 ## 1. From a target API to a verdict
 
@@ -25,9 +25,9 @@ flowchart TD
     class gen,mut,oracle component
 ```
 
-The Program Generator verifies that `probe` reaches the API with the inputs from `build`. It saves the program and inputs. The engine selects one **primary tensor** at a time. Below, `A` and `B` denote that tensor before and after mutation. At the program boundary each stands for the complete input collection, including any views that must change together.
+The Program Generator verifies that `probe` reaches the API using inputs from `build`, then saves both program and inputs. The engine mutates one **primary tensor** at a time. `A` and `B` denote the primary before and after mutation, or the full input groups at the program boundary, including related views.
 
-For example, in `torch.matmul(A, W)`, let `A` have shape `(2, 3)` and let `W` be an independent compatible matrix. The engine can supply `B` with the same entries and stride `(1, 2)` in place of `A` with stride `(3, 1)`. The Oracle uses the same program and the same `W` in both runs. A new representation qualifies for testing. The Oracle reports a pass when the required observations agree, a suspect for an unexplained discrepancy, or an inapplicable comparison or execution error with evidence. A suspect needs reproduction before anyone can claim a framework defect.
+For `torch.matmul(A, W)`, replace `A` of shape `(2, 3)` and stride `(3, 1)` with equal-valued `B` of stride `(1, 2)`. Keep the program and independent compatible matrix `W` fixed. The Oracle passes matching observations, flags unexplained differences as suspects and records evidence for errors or inapplicable comparisons. Reproduce suspects before claiming a defect.
 
 ## 2. Exploring one primary tensor
 
@@ -62,9 +62,9 @@ flowchart TD
     class start state
 ```
 
-The engine drives this loop. It groups named input positions by storage and coalesces repeated references to the same object. A fresh explorer and tracker serve each original case, device and distinct primary. Other members of its group participate in validation and replay. Unrelated groups retain their original semantics. Preflight exclusions are recorded before path selection.
+Group slots by storage and coalesce repeated objects. Use a fresh explorer and tracker per case, device and primary. Validate and replay the whole group, preserving unrelated inputs. Record exclusions before search.
 
-The Explorer defaults to maximum length 3, and the [NablaFuzz experiment](nabla_fuzz.md#search-configurations) uses 5, the common upper bound. Default budgets allow 256 paths per primary and 32 backward choices per path. Each issued path costs one path slot. A path can produce several keys from the same class. Each **new key** retains a group for API eligibility checks. The number of **new classes** measures discovery. The strategy sees all observed classes together. A crash keeps prior validated groups and coverage but excludes that path from learning.
+The Explorer defaults to a maximum length of 3. [NablaFuzz](nabla_fuzz.md#search-configurations) sets the upper bound of 5. Default budgets are 256 paths per primary and 32 backward choices per path. Charge each issued path once. Retain each **new key** for eligibility checks, even within a known class. Count **new classes** for discovery and report all observed classes together to the strategy. A crash preserves validated groups and coverage but excludes the path from learning.
 
 ## 3. How one path preserves values
 
@@ -95,9 +95,9 @@ flowchart TD
     class fwd,save forward
 ```
 
-Each step of backward construction chooses parameters for a forward operation. An infeasible branch at any stage goes directly to the retry decision. The Registry resumes at the nearest remaining choice. An unexpected crash ends the path. Only reached steps appear in the trace.
+Backward construction selects forward parameters. On infeasibility the Registry retries the nearest remaining choice. A crash ends the path. Trace only reached steps.
 
-To see why preparation matters, take the single-step path `TRANSPOSE(0, 1)`. Rows are separated by a slash. Storage lists show physical order.
+For `TRANSPOSE(0, 1)`, slashes separate logical rows. Storage shows physical order.
 
 | Stage | Logical rows | Shape | Stride | Storage |
 | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ To see why preparation matters, take the single-step path `TRANSPOSE(0, 1)`. Row
 | Prepared C′ | `1 4 / 2 5 / 3 6` | `(3, 2)` | `(2, 1)` | `1 4 2 5 3 6` |
 | Result B | `1 2 3 / 4 5 6` | `(2, 3)` | `(1, 2)` | `1 4 2 5 3 6` |
 
-The two transposes restore the logical rows. The contiguous copy between them changes the storage order. The Registry validates the final input group. The Oracle checks that the validated representation reaches the target call inside `probe`.
+Two transposes restore the rows while the intervening contiguous copy changes storage order. The Registry validates the group. The Oracle verifies its representation at the target inside `probe`.
 
 ## 4. Who calls whom
 
@@ -148,11 +148,11 @@ sequenceDiagram
     end
 ```
 
-The Registry supplies each inspected final state in `ExecutionResult.candidates`. The engine and tracker reuse it. The explorer never runs transformations. Its strategy has read-only access to the tracker. When `next_path()` returns `None`, the engine stops without reporting another path.
+The engine and tracker reuse the Registry's final states in `ExecutionResult.candidates`. The Explorer never runs transformations. Its strategy can only read the tracker. When `next_path()` returns `None`, stop without another report.
 
 ## Shared Contracts
 
-Put shared declarations and pure representation functions in a common module that imports none of the engine components. Each specification below owns the semantics of its contracts. Explorer and Coverage can then use the same types without a circular import.
+Keep shared declarations and pure representation functions in a module that imports no engine components. Each linked specification defines its contracts.
 
 | Contract | Defined by | Consumers and purpose |
 | --- | --- | --- |
@@ -169,9 +169,9 @@ Put shared declarations and pure representation functions in a common module tha
 
 ## Oracle boundary and replay
 
-1. In the [NablaFuzz experiment](nabla_fuzz.md#fr-2--generation-and-native-execution), source generation and input materialization fill the role of `build` and the original target invocation fills the role of `probe`. The Adapter checks that each eligible group reaches that call intact [after native input copying](nabla_fuzz.md#fr-4--preserve-the-representation-through-input-copying).
-2. For each same-device comparison prefer a compatible contiguous reference, otherwise use a qualified original with a different key and record the fallback. Match logical inputs, alias relations, program, RNG and execution settings within each pair. Skip comparisons with unverified preconditions.
-3. Preserve NablaFuzz's native gradient settings. Rebuild independent variables on gradient-free storage, preserving views and sibling aliases. Repeated occurrences of one object share one variable. Reuse observed outputs and first derivatives within each mode without scheduling extra gradient executions. Keep value and derivative verdicts separate. The [Oracle policy](oracle.md#fr-2--pair-selection-and-execution) defines numerical comparison and skips. Registry validation always uses exact logical equality.
-4. Save the program, corpus identity, original inputs and slots, ordered path and selected attempt, parameters, source or reconstruction data, group descriptors, observed states, settings, seeds, framework and device versions, dtype, [observation or replay data](parallel_execution.md#fr-4--retain-compact-results-and-reproducible-exceptions) and verdicts. Replay the selected group directly without an LLM, strategy sampling or parameter search. Recheck values, states and aliases. Keep replay separate from search counts.
+1. [NablaFuzz](nabla_fuzz.md#fr-2--generation-and-native-execution) maps source generation and input materialization to `build` and the target call to `probe`. The Adapter verifies each eligible group at that call [after copying](nabla_fuzz.md#fr-4--preserve-the-representation-through-input-copying).
+2. Match device, program, logical inputs, aliases, random state and settings. Prefer a compatible contiguous reference. Record any fallback to a qualified original with a different key. Skip unverified pairs.
+3. Preserve native gradient settings. Rebuild independent variables on gradient-free storage, retaining views and aliases. Repeated objects share one variable. The [Oracle](oracle.md#fr-2--pair-selection-and-execution) compares captured outputs and first derivatives separately within each mode without extra gradient runs. Registry validation requires exact logical equality.
+4. Save the program, corpus ID, inputs, slots, path, attempt, parameters, source or reconstruction data, group descriptors, states, settings, seeds, framework and device versions, dtype, [observations or replay data](parallel_execution.md#fr-4--retain-compact-results-and-reproducible-exceptions) and verdicts. Replay directly without an LLM, strategy sampling or parameter search. Recheck values, states and aliases outside search counts.
 
-**Acceptance example.** For floating inputs with gradients enabled and a unit upstream gradient, take `x = [1., 2., 3., 4.]` and `y` sharing the slice `x[1:3]`. Then the probe `x.sum() + y.sum()` has input gradients `[1, 1, 1, 1]` and `[1, 1]` for independent API variables sharing storage. Differentiating through the creation of `y` would count its contribution again in `x`. For `probe(x, x)` using the same sum expression, the one variable receives twos. A replay must reproduce the corresponding identity pattern and observations.
+**Acceptance example.** With gradients enabled, let `x = [1., 2., 3., 4.]` and `y` share the slice `x[1:3]`. For independent API variables and unit upstream gradient, `x.sum() + y.sum()` gives gradients `[1, 1, 1, 1]` and `[1, 1]`. Differentiating through the slice would double-count its contribution to `x`. In `probe(x, x)` one variable receives twos. Replay must reproduce both identity and observations.
