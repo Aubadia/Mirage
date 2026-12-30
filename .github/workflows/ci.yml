@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  repository-checks:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate files, commit subjects and decision logs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: python3 scripts/repository_checks.py range "$BASE" HEAD
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
