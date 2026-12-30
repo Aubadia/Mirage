@@ -28,9 +28,7 @@ if [[ $# != 2 ]]; then
 fi
 centaur=$(cd "$1" && pwd -P)
 destination=$2
-# Slurm executes a spooled copy, so use the submit directory in a batch job.
-repo=${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)}
-pin=$(<"$repo/src/mirage/centaur/REVISION")
+pin=2d72c5bc7b095d456c606210f4d2156e40a0799f
 if [[ $(git -C "$centaur" rev-parse HEAD) != "$pin" ||
       -n $(git -C "$centaur" status --porcelain --untracked-files=no) ]]; then
     echo "Expected an unmodified Centaur checkout at $pin" >&2
@@ -45,20 +43,20 @@ mkdir -p "$(dirname "$destination")"
 mkdir "$destination"
 destination=$(cd "$destination" && pwd -P)
 cp "$centaur/requirements.txt" "$destination/2.7.1.in"
-# The 2.15.0 worker uses Mirage's runtime pins plus Centaur's extra imports.
+# Runtime imports for unmodified Centaur eval, generator and utils modules.
 cat > "$destination/2.15.0.in" <<'EOF'
+torch==2.15.0
+numpy==2.5.5
 psutil==7.2.2
 tensorflow==2.22.0
 EOF
 uv --version > "$destination/uv-version.txt"
 for build in 2.7.1 2.15.0; do
-    inputs=("$destination/$build.in")
     if [[ $build == 2.7.1 ]]; then
         python=3.12
         backend=${MIRAGE_BACKEND_27:-}
     else
         python=3.14
-        inputs+=("$repo/pyproject.toml")
         backend=${MIRAGE_BACKEND_215:-}
     fi
     flags=()
@@ -68,17 +66,10 @@ for build in 2.7.1 2.15.0; do
     lock="$destination/$build.txt"
     uv pip compile --quiet --generate-hashes --python-version "$python" \
         --python-platform x86_64-unknown-linux-gnu "${flags[@]}" \
-        "${inputs[@]}" --output-file "$lock"
+        "$destination/$build.in" --output-file "$lock"
     if (( ! resolve )); then
         venv="$destination/$build"
-        # A shared home can put a different architecture's Python first on
-        # PATH. Use the runnable interpreter found for this stack explicitly.
-        if interpreter=$(uv python find --no-project "$python"); then
-            uv venv --no-project --python "$interpreter" "$venv"
-        else
-            echo "No local Python $python found. Requesting a managed interpreter." >&2
-            uv venv --no-project --managed-python --python "$python" "$venv"
-        fi
+        uv venv --no-project --python "$python" "$venv"
         uv pip sync --python "$venv/bin/python" --require-hashes "${flags[@]}" "$lock"
         uv pip check --python "$venv/bin/python"
         cp "$lock" "$venv/mirage-requirements.txt"

@@ -11,9 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from mirage.centaur import DEFAULT_INPUTS
 from mirage.cluster.campaign import Item, read_campaign
-from mirage.cluster.provenance import PACKAGE
 from mirage.storage.journal import sync_dir
 
 CENTAUR_FILES = (
@@ -42,7 +40,7 @@ def invocation(
     apis: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Mount runtime files read-only and allow writes only to scratch and the owned item."""
-    code = PACKAGE.parent
+    code = Path(__file__).resolve().parents[2]
     python = Path(env["python"])
     centaur = Path(env["centaur_root"])
     keep = (
@@ -63,7 +61,6 @@ def invocation(
         MKL_NUM_THREADS=str(threads),
         OPENBLAS_NUM_THREADS=str(threads),
         PYTHONNOUSERSITE="1",
-        PYTHONSAFEPATH="1",
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONPATH=str(code),
         MIRAGE_CENTAUR_ROOT=str(centaur),
@@ -212,7 +209,7 @@ def auxiliary(args: argparse.Namespace) -> None:
             "library_roots": roots,
         }
         if args.command == "prepare":
-            inputs = (args.inputs or checkout / DEFAULT_INPUTS).resolve()
+            inputs = (args.inputs or checkout / ".tmp/fuzz_inputs").resolve()
             reads.append(inputs)
             argv.extend(["--inputs", str(inputs)])
         else:

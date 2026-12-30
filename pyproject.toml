@@ -1,36 +1,21 @@
 [project]
 name = "mirage"
 version = "0.1.0"
-description = "Test PyTorch numerical correctness across tensor representations"
+description = "Add your description here"
 readme = "README.md"
 authors = [
     { name = "asciibase64", email = "ilsao@outlook.com" }
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "numpy==2.5.5",
     "torch==2.15.0",
 ]
 
-[tool.uv]
-# A non-editable worker or controller must pick up package and pin changes.
-cache-keys = [
-    { file = "pyproject.toml" },
-    { file = "README.md" },
-    { file = "src/mirage/**/*.py" },
-    { file = "src/mirage/centaur/REVISION" },
-]
-
 [tool.pyrefly]
-use-ignore-files = true
-search-path = ["src", "."]
 project-includes = [
     "**/*.py*",
     "**/*.ipynb",
 ]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
 
 [project.scripts]
 mirage = "mirage:main"

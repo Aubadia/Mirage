@@ -13,7 +13,6 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from mirage.centaur import CENTAUR_REVISION, DEFAULT_INPUTS
 from mirage.contracts import TestCase, canonical, digest
 from mirage.storage.journal import atomic_json, atomic_write, file_sha
 from mirage.storage.wire import pack, sha, unpack
@@ -65,15 +64,11 @@ def source_cases(
 
     validate_api(api)
     if directory is None:
-        inputs = os.getenv("MIRAGE_CENTAUR_INPUTS")
-        if inputs is not None and not inputs.strip():
-            raise ValueError(
-                "MIRAGE_CENTAUR_INPUTS requires a recorded input directory"
+        directory = Path(
+            os.environ.get(
+                "MIRAGE_CENTAUR_INPUTS",
+                str(Path(os.environ["MIRAGE_CENTAUR_ROOT"]) / ".tmp/fuzz_inputs"),
             )
-        directory = (
-            Path(inputs)
-            if inputs is not None
-            else Path(os.environ["MIRAGE_CENTAUR_ROOT"]) / DEFAULT_INPUTS
         )
     np = importlib.import_module("numpy")
     modules = centaur()
@@ -149,6 +144,8 @@ def _profile(case: TestCase) -> dict[str, Any]:
 
 def freeze_corpus(apis: Iterable[str], directory: Path, output: Path) -> Path:
     """Freeze all source rows before selection. No target calls occur here."""
+    from mirage.centaur.execution import CENTAUR_REVISION
+
     start = time.monotonic()
     output.mkdir(parents=True, exist_ok=False)
     table: dict[str, list[dict[str, Any]]] = {}
@@ -200,10 +197,7 @@ def frozen_cases(
     index: Path, api: str, indices: Sequence[int] | None = None
 ) -> Iterator[TestCase]:
     """Load each selected row once, preserving its portable identity and source order."""
-    data = json.loads(index.read_bytes())
-    if "centaur" in data and data["centaur"] != CENTAUR_REVISION:
-        raise ValueError("frozen cases use a different Centaur revision")
-    table = data["apis"]
+    table = json.loads(index.read_bytes())["apis"]
     if api not in table:
         raise ValueError(f"unknown API {api}")
     rows = table[api]

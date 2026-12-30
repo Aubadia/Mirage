@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -167,6 +168,7 @@ def replay(root: Path, item: Item, cid: str) -> dict[str, Any]:
     """Verify runtime, input and campaign fingerprints. Never open the journal for writing."""
     cfg = read_campaign(root)
     env = json.loads(cfg.environments[item.torch_version].read_bytes())
+    os.environ["MIRAGE_CENTAUR_ROOT"] = env["centaur_root"]
     torch.set_num_threads(cfg.threads_per_worker)
     from mirage.cluster.scheduler import check_allocation
 

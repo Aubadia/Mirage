@@ -124,7 +124,6 @@ def summarize(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 "api_rejections",
                 "interrupted_materializations",
                 "gradient_forwards",
-                "gradient_timings",
                 "co_completed",
                 "valid",
             ),
@@ -180,10 +179,7 @@ def summarize(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             counts["reached_api"] += 1
         elif event == "device_end":
             unresolved.discard(tuple(key[:-1]))
-            if entry.get("elapsed") is not None:
-                times[data["mode"] + "_forward"] += elapsed
-                if data["mode"] == "gradient":
-                    counts["gradient_timings"] += 1
+            times[data["mode"] + "_forward"] += elapsed
             counts["infra_errors"] += int(data.get("infra_error", False))
             counts["integration_errors"] += int(data.get("integration_error", False))
             if data.get("infra_error") or data.get("integration_error"):
@@ -201,9 +197,7 @@ def summarize(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             unresolved.add(tuple(key[:-1]))
         elif event == "vjp_end":
             unresolved.discard(tuple(key[:-1]))
-            if entry.get("elapsed") is not None:
-                times["vjp"] += elapsed
-                counts["gradient_timings"] += 1
+            times["vjp"] += elapsed
             if data.get("infra_error"):
                 counts["infra_errors"] += 1
                 invalid[key[1]].add("backward")
@@ -362,16 +356,6 @@ def _strategy_metrics(primaries: list[dict[str, Any]], budget: int) -> dict[str,
             totals["unique_representations"], totals["paths_attempted"]
         ),
     }
-
-
-def _gradient_seconds(
-    counts: Mapping[str, int], times: Mapping[str, float]
-) -> float | None:
-    """Only report a total when every observed gradient call has a duration."""
-    calls = counts["gradient_forwards"] + counts["vjp_calls"]
-    if not calls or counts["gradient_timings"] != calls:
-        return None
-    return times.get("gradient_forward", 0.0) + times.get("vjp", 0.0)
 
 
 def _projection(group: str, counts: Counter[str]) -> dict[str, int]:
@@ -594,8 +578,7 @@ def analyze(root: Path, confirmations: Path | None = None) -> dict[str, Any]:
                 "unique_confirmed_bugs": {k: len(v) for k, v in matches.items()},
                 "excluded": [a for a, r in per_api.items() if r["budget"] is None],
             },
-            "rq2_gradient_seconds": _gradient_seconds(
-                groups["mirage"]["counts"], groups["mirage"]["times"]
-            ),
+            "rq2_gradient_seconds": groups["mirage"]["times"].get("gradient_forward", 0)
+            + groups["mirage"]["times"].get("vjp", 0),
         }
     return report

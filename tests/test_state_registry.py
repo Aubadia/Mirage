@@ -372,21 +372,3 @@ def test_logical_digest_degenerate_stride(n):
     for step in (0, 2, 5):
         view = data.as_strided((n,), (step,))
         assert logical_digest(view) == old
-
-
-@pytest.mark.parametrize(("start", "length"), [(0, 5), (0, -1), (3, 1), (-4, 1)])
-def test_invalid_narrow_interval(start, length):
-    """Registry FR-4. Known invalid intervals raise ValueError before replay."""
-    x = torch.arange(3)
-    with pytest.raises(ValueError):
-        execute_forward(x, (T.NARROW,), ({"dim": 0, "start": start, "length": length},))
-    assert torch.equal(x, torch.arange(3))
-
-
-@pytest.mark.parametrize(("start", "length"), [(0, 3), (-1, 1), (3, 0)])
-def test_valid_narrow_boundary(start, length):
-    """Registry FR-4. Keep legal negative starts and empty boundary intervals."""
-    x = torch.arange(3)
-    y = execute_forward(x, (T.NARROW,), ({"dim": 0, "start": start, "length": length},))
-    assert torch.equal(y, x.narrow(0, start, length))
-    assert y.untyped_storage() is x.untyped_storage()

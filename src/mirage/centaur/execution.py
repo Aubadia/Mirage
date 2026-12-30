@@ -11,16 +11,13 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from threading import RLock
 from typing import Any, cast
 
 import torch
 
-from mirage.centaur import CENTAUR_REVISION
 from mirage.contracts import (
-    TORCH_VERSIONS,
     Device,
     DeviceExecutionResult,
     Mode,
@@ -45,8 +42,9 @@ from mirage.mutation.state import (
     same_partition,
 )
 from mirage.oracle import gradient_inputs, tensor_leaves
-from mirage.storage.wire import Unsupported, copy_inputs, cpu_byte_view, pack, sha
+from mirage.storage.wire import Unsupported, pack, sha, unpack
 
+CENTAUR_REVISION = "2d72c5bc7b095d456c606210f4d2156e40a0799f"
 Case = TestCase | MutationCase
 _LOCK = RLock()
 
@@ -74,20 +72,13 @@ def using_centaur(modules: CentaurBindings) -> Generator[None]:
 
 
 def centaur() -> CentaurBindings:
-    """Use an explicit fixture or the bindings for the currently selected checkout."""
     bound = _BINDINGS.get()
     if bound is not None:
         return bound
     root = os.environ.get("MIRAGE_CENTAUR_ROOT")
     if not root:
         raise RuntimeError("set MIRAGE_CENTAUR_ROOT to the pinned Centaur checkout")
-    return _checkout(Path(root).resolve(strict=True))
-
-
-@lru_cache(maxsize=1)
-def _checkout(directory: Path) -> CentaurBindings:
-    # Keep fixture overrides separate. Changing roots must repeat the origin
-    # checks, including when Python already cached a previous checkout's modules.
+    directory = Path(root).resolve()
     if not (directory / "eval/oracle.py").is_file():
         raise FileNotFoundError(directory / "eval/oracle.py")
     sys.path.insert(0, str(directory))
@@ -104,16 +95,18 @@ def _checkout(directory: Path) -> CentaurBindings:
             Path(str(m.__file__)).resolve().is_relative_to(directory) for m in modules
         ):
             raise RuntimeError("Centaur imports resolved outside the selected checkout")
-        return CentaurBindings(*modules)
+        bound = CentaurBindings(*modules)
+        _BINDINGS.set(bound)
+        return bound
     finally:
         sys.path.pop(0)
 
 
 def version() -> TorchVersion:
     value = str(torch.__version__).split("+")[0]
-    if value not in TORCH_VERSIONS:
+    if value not in ("2.7.1", "2.15.0"):
         raise RuntimeError(f"unsupported PyTorch release {value}")
-    return value
+    return cast(TorchVersion, value)
 
 
 def original(case: Case) -> TestCase:
@@ -156,12 +149,9 @@ def case_id(case: Case) -> str:
 
 
 def rng_state() -> dict[str, Any]:
-    state = {
-        "python": random.getstate(),
-        "cpu": cpu_byte_view(torch.get_rng_state()).tobytes(),
-    }
+    state = {"python": random.getstate(), "cpu": bytes(torch.get_rng_state().tolist())}
     if torch.cuda.is_available():
-        state["cuda"] = cpu_byte_view(torch.cuda.get_rng_state()).tobytes()
+        state["cuda"] = bytes(torch.cuda.get_rng_state().tolist())
     if "numpy" in sys.modules:
         np = importlib.import_module("numpy")
         name, keys, index, gauss, cached = np.random.get_state()
@@ -289,7 +279,7 @@ def inspect_slots(inputs: Slots) -> dict[TensorPath, RepresentationState]:
 def materialize(case: TestCase, device: Device) -> dict[str, Any]:
     with isolated(case):
         return centaur().utils.get_input(
-            case.api, copy_inputs(case.input_dict), cpu=device == "cpu", lib="torch"
+            case.api, unpack(pack(case.input_dict)), cpu=device == "cpu", lib="torch"
         )
 
 
@@ -642,7 +632,7 @@ class Capture:
                 oracle.run,
                 oracle.run_api,
                 case.api,
-                copy_inputs(case.input_dict),
+                unpack(pack(case.input_dict)),
                 cpu=self.device == "cpu",
                 lib="torch",
             )

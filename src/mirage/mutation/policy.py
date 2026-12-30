@@ -70,7 +70,6 @@ class SearchPolicy:
     representation_dependent: tuple[str, ...] = (
         "torch.as_strided",
         "torch.as_strided_copy",
-        "torch.as_strided_scatter",
         "torch.empty_strided",
         "torch.is_conj",
         "torch.is_neg",

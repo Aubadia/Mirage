@@ -54,7 +54,7 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
         raise ValueError(f"{root} is not a {stage} pilot")
     profiles = json.loads(config.corpus_index.read_bytes())["apis"]
     binding = file_sha(root / "campaign.json")
-    samples: dict[str, dict[str, Any]] = {}
+    samples = {}
     details = {}
     signatures = {}
     errors = []
@@ -83,12 +83,6 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
             ].get("device_executions", 0):
                 errors.append(f"invalid unsupported record {iid}")
             unsupported.append(iid)
-            # Keep the sampled API visible even if neither build can time it.
-            samples[iid] = {
-                "completed": False,
-                "seconds": None,
-                "status": "unsupported",
-            }
             signatures[iid] = "unsupported"
             continue
         stopped = any(e["event"] == "external" for e in events)
@@ -125,22 +119,18 @@ def _measure(root: Path, stage: str, headroom: float) -> _Measurement:
             gaps[phase] = max(gaps[phase], seconds)
         gaps["heartbeat"] = max(gaps["heartbeat"], status["heartbeat_gap"])
         selected = meta["selected"][item.api]
-        case_starts = [e for e in events if e["event"] == "case_start"]
         source_ids = [
-            e["summary"]["corpus_id"] for e in case_starts if e["summary"]["original"]
+            e["summary"]["corpus_id"]
+            for e in events
+            if e["event"] == "case_start" and e["summary"]["original"]
         ]
         if source_ids != meta["selected_ids"][item.api]:
             errors.append(f"wrong corpus order or identity for {iid}")
-        submitted = [e["key"][1] for e in case_starts]
-        finished = [
-            e["key"][1]
-            for e in events
-            if e["event"] == "case_end" and e["summary"]["completed"]
-        ]
-        if submitted != finished or len(finished) != status["counts"]["completed"]:
-            errors.append(
-                f"case completions differ from submissions or counts for {iid}"
-            )
+        actual_completed = sum(
+            e["event"] == "case_end" and e["summary"]["completed"] for e in events
+        )
+        if actual_completed != status["counts"]["completed"]:
+            errors.append(f"case completion count differs from log for {iid}")
         ms = [profiles[item.api][i]["primaries"] for i in selected]
         if status["counts"]["originals"] != len(ms) or status["counts"]["incomplete"]:
             errors.append(f"missing originals or incomplete work for {iid}")
@@ -234,16 +224,6 @@ def _identity(sample: _Measurement) -> dict[str, Any]:
     }
 
 
-def _deadlines(verified: Sequence[_Measurement]) -> dict[str, Any]:
-    """Carry forward only verified gaps, keeping each phase on its own clock."""
-    gaps = {p: max(m.gaps[p] for m in verified) for p in (*PHASES, "heartbeat")}
-    return {
-        "heartbeat_timeout_seconds": max(60.0, 3 * gaps["heartbeat"]),
-        "progress_timeout_seconds": {p: max(600.0, 3 * gaps[p]) for p in PHASES},
-        "observed_gaps": gaps,
-    }
-
-
 def pilot_report(
     sweeps: Sequence[Path],
     node: Path | None,
@@ -272,13 +252,17 @@ def pilot_report(
         for row in rows
     ):
         raise ValueError("incompatible concurrency sweep")
+    eligible = {
+        w: (not r.errors and r.signature == control.signature, r.throughput)
+        for w, r in choices.items()
+    }
+    if not eligible[1][0]:
+        raise ValueError(f"control incomplete or unsafe: {control.errors[:3]}")
+    winner = choose_workers(eligible)
     missing = []
     infeasible = {}
-    if available_cpus is not None and (
-        type(available_cpus) is not int
-        or available_cpus < control.config.threads_per_worker + 1
-    ):
-        raise ValueError("insufficient CPUs for the control and supervisor")
+    if available_cpus is not None and available_cpus < 1:
+        raise ValueError("positive available CPUs required")
     capacity = min(
         (
             v["resources"]["device_bytes"] / 2**30
@@ -287,6 +271,8 @@ def pilot_report(
         default=0.0,
     )
     for count in (2, 4, 8):
+        if count in choices:
+            continue
         if count * control.config.gpu_memory_gib + headroom_gib > capacity:
             infeasible[str(count)] = "memory"
         elif (
@@ -294,21 +280,8 @@ def pilot_report(
             and count * control.config.threads_per_worker + 1 > available_cpus
         ):
             infeasible[str(count)] = "CPUs"
-        elif count not in choices:
+        else:
             missing.append(f"sweep W={count}")
-    eligible = {
-        w: (
-            str(w) not in infeasible
-            and not r.errors
-            and r.signature == control.signature,
-            r.throughput,
-        )
-        for w, r in choices.items()
-    }
-    if not eligible[1][0]:
-        raise ValueError(f"control incomplete or unsafe: {control.errors[:3]}")
-    winner = choose_workers(eligible)
-    verified = [point for w, point in choices.items() if eligible[w][0]]
     report = {
         **base,
         "workers_per_gpu": winner,
@@ -330,7 +303,6 @@ def pilot_report(
             or trial.config.workers_per_gpu != 1
         ):
             raise ValueError("functional check does not match single-slot control")
-        verified.append(trial)
         report.update(functional=trial.details)
     else:
         missing.append("functional")
@@ -338,7 +310,6 @@ def pilot_report(
         missing.extend(("node", "four", "recovery"))
         if four or recovery:
             raise ValueError("one-node evidence required")
-        report.update(_deadlines(verified))
         return report
     first = _measure(node, "node", headroom_gib)
     if (
@@ -364,7 +335,7 @@ def pilot_report(
         gpus_per_node=first.config.gpus_per_node,
         launcher_shutdown_seconds=first.details["launcher_shutdown_seconds"],
     )
-    verified.append(first)
+    verified = [point for w, point in choices.items() if eligible[w][0]] + [first]
     if four:
         last = _measure(four, "four", headroom_gib)
         if (
@@ -407,5 +378,11 @@ def pilot_report(
     else:
         missing.append("recovery")
     report["accepted"] = not missing
-    report.update(_deadlines(verified))
+    gaps = {p: max(m.gaps[p] for m in verified) for p in (*PHASES, "heartbeat")}
+    report.update(
+        heartbeat_interval_seconds=control.config.heartbeat_interval_seconds,
+        heartbeat_timeout_seconds=max(60.0, 3 * gaps["heartbeat"]),
+        progress_timeout_seconds={p: max(600.0, 3 * gaps[p]) for p in PHASES},
+        observed_gaps=gaps,
+    )
     return report

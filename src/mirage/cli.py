@@ -9,18 +9,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from mirage.centaur import DEFAULT_INPUTS
 from mirage.cluster.campaign import (
     EXCLUSIONS,
     PHASES,
-    PILOT_STAGES,
     VERSIONS,
     CampaignConfig,
     Item,
     build_manifest,
     freeze_campaign,
     manifest_rows,
-    measured_settings,
     read_campaign,
 )
 from mirage.contracts import canonical
@@ -28,15 +25,8 @@ from mirage.mutation.policy import SearchPolicy
 from mirage.storage.journal import FileJournal, atomic_json, file_sha
 
 
-class _Parser(argparse.ArgumentParser):
-    """Require complete option names on the command and every subcommand."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, allow_abbrev=False, **kwargs)
-
-
 def _parser() -> argparse.ArgumentParser:
-    parser = _Parser(
+    parser = argparse.ArgumentParser(
         prog="mirage",
         description="Test tensor representation invariance within a PyTorch build.",
     )
@@ -49,9 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument(
         "--apis", type=Path, help="source API list, defaults to a single matmul example"
     )
-    init.add_argument(
-        "--output-root", type=Path, help="campaign storage, defaults to DIRECTORY/runs"
-    )
+    init.add_argument("--output-root", default="/work/asciibase64/mirage", type=Path)
     for name, description in (
         ("prepare", "freeze Centaur inputs without calling the target"),
         ("preflight", "verify a pinned environment on one allocated GPU"),
@@ -95,9 +83,8 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--workers-per-gpu", type=int)
             p.add_argument(
                 "--stage",
-                choices=PILOT_STAGES,
+                choices=["functional", "sweep", "node", "four", "recovery"],
                 default="node",
-                help="sample and allocation to freeze (default: node)",
             )
         else:
             p.add_argument(
@@ -150,7 +137,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _init(folder: Path, output_root: Path | None, api_list: Path | None = None) -> None:
+def _init(folder: Path, output_root: Path, api_list: Path | None = None) -> None:
     from mirage.centaur.corpus import read_apis
 
     names = read_apis(api_list) if api_list else ["torch.matmul"]
@@ -175,12 +162,12 @@ def _init(folder: Path, output_root: Path | None, api_list: Path | None = None) 
         60,
         {p: 600 for p in PHASES},
         "B1",
-        (output_root or folder / "runs").resolve(),
+        output_root.resolve(),
         pilot=True,
         max_cases_per_api=20,
     )
     for path, data in zip(
-        paths[:2], (settings.as_dict(), asdict(SearchPolicy())), strict=True
+        paths, (settings.as_dict(), asdict(SearchPolicy())), strict=False
     ):
         path.write_text(json.dumps(data, indent=2) + "\n")
     paths[2].write_text("\n".join(names) + "\n")
@@ -211,7 +198,18 @@ def _configured(args: argparse.Namespace) -> CampaignConfig:
     if args.evidence:
         data["pilot_evidence"] = str(args.evidence.resolve())
         report = json.loads(args.evidence.read_bytes())
-        data.update(measured_settings(report))
+        for field in (
+            "workers_per_gpu",
+            "gpus_per_node",
+            "gpu_memory_gib",
+            "threads_per_worker",
+            "placement",
+            "heartbeat_interval_seconds",
+            "heartbeat_timeout_seconds",
+            "progress_timeout_seconds",
+        ):
+            if field in report:
+                data[field] = report[field]
     for field in ("name", "nodes", "gpus_per_node", "workers_per_gpu"):
         if (value := getattr(args, field, None)) is not None:
             data[field] = value
@@ -263,7 +261,7 @@ def dispatch(argv: list[str]) -> int:
             os.environ["MIRAGE_CENTAUR_ROOT"] = str(root)
             freeze_corpus(
                 read_apis(args.apis or root / "torch_apis.txt", EXCLUSIONS),
-                args.inputs or root / DEFAULT_INPUTS,
+                args.inputs or root / ".tmp/fuzz_inputs",
                 args.output.resolve(),
             )
         elif command in ("pilot", "manifest"):

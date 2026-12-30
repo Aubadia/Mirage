@@ -10,7 +10,6 @@ from typing import Any
 import torch
 
 from mirage.contracts import (
-    TORCH_VERSIONS,
     ComparisonRequest,
     ComparisonResult,
     DeviceExecutionResult,
@@ -298,7 +297,7 @@ class RepresentationOracle:
         if (
             not isinstance(request, ComparisonRequest)
             or request.device not in ("cpu", "cuda")
-            or request.torch_version not in TORCH_VERSIONS
+            or request.torch_version not in ("2.7.1", "2.15.0")
             or not request.api
             or not isinstance(request.primary, tuple)
             or not request.primary

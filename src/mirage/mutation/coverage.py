@@ -29,7 +29,6 @@ from mirage.contracts import (
     representation_hash,
     representation_key,
 )
-from mirage.mutation.state import inspect_tensor
 
 _PHASES = (
     "backward",
@@ -60,41 +59,38 @@ def _require(condition: bool, reason: str) -> None:
 
 
 @dataclass
-class _Visits:
-    seen: set[CoverageRequirement] = field(default_factory=set)
-    counts: Counter[str] = field(default_factory=Counter)
-
-    def update(self, requirements: set[CoverageRequirement]) -> None:
-        for requirement in requirements - self.seen:
-            self.counts[requirement[0]] += 1
-            self.seen.add(requirement)
-
-
-@dataclass
 class _Phase:
-    attempted: _Visits = field(default_factory=_Visits)
-    succeeded: _Visits = field(default_factory=_Visits)
+    possible: frozenset[CoverageRequirement]
+    attempted: set[CoverageRequirement] = field(default_factory=set)
+    succeeded: set[CoverageRequirement] = field(default_factory=set)
 
-    def snapshot(self, totals: Counter[str]) -> PhaseCoverage:
-        counts = (totals, self.attempted.counts, self.succeeded.counts)
+    def snapshot(self) -> PhaseCoverage:
+        counts = [
+            Counter(r[0] for r in s)
+            for s in (self.possible, self.attempted, self.succeeded)
+        ]
         return PhaseCoverage(
             *(count[kind] for kind in ("node", "pair", "edge") for count in counts)
         )
 
 
 def _matches(t: torch.Tensor, s: RepresentationState) -> bool:
-    """Verify the tensor against the recorded key without reading logical values."""
-    if not isinstance(t, torch.Tensor) or not isinstance(s, RepresentationState):
-        return False
-    # Key serialization stringifies these fields. Reject string substitutes
-    # before comparing the rest of the layout against the Registry snapshot.
-    if (t.dtype, t.device, t.layout) != (s.dtype, s.device, s.layout):
-        return False
-    actual = inspect_tensor(t)
-    return (
-        representation_key(actual) == representation_key(s)
-        and actual.requires_grad == s.requires_grad
-        and actual.storage_nbytes == s.storage_nbytes
+    """Check payload metadata without recomputing semantic validation or reading values."""
+    return bool(
+        isinstance(t, torch.Tensor)
+        and isinstance(s, RepresentationState)
+        and t.layout == s.layout
+        and t.dtype == s.dtype
+        and t.device == s.device
+        and tuple(t.shape) == s.shape
+        and t.stride() == s.stride
+        and t.storage_offset() == s.storage_offset
+        and t.is_conj() == s.is_conj
+        and t.is_neg() == s.is_neg
+        and t._is_view() == s.is_view
+        and t.is_pinned() == s.is_pinned
+        and t.requires_grad == s.requires_grad
+        and t.untyped_storage().nbytes() == s.storage_nbytes
     )
 
 
@@ -331,13 +327,9 @@ class CoverageTracker:
             possible.update(
                 ("edge", a, b) for a, b in itertools.permutations(transforms, 2)
             )
-        self._possible = frozenset(possible)
-        self._totals: Counter[str] = Counter(r[0] for r in possible)
-        self._phases = {p: _Phase() for p in ("construction", "forward")}
-        self._paths_succeeded = 0
-        self._branches_used = 0
-        self._forward_calls = 0
-        self._valid_candidates = 0
+        self._phases = {
+            p: _Phase(frozenset(possible)) for p in ("construction", "forward")
+        }
         self._rows: dict[Path, PathStatistics] = {}
         self._counts: Counter[tuple[int, Path]] = Counter()
         self._sets: Counter[Path] = Counter()
@@ -406,7 +398,7 @@ class CoverageTracker:
         if phase not in self._phases:
             raise ValueError("unknown phase")
         current = self._phases[phase]
-        return self._possible - current.attempted.seen
+        return current.possible - current.attempted
 
     def record_path(self, result: ExecutionResult) -> tuple[RepresentationRecord, ...]:
         """Validate the entire result and stage each novelty decision before committing."""
@@ -450,22 +442,19 @@ class CoverageTracker:
             new,
             sum(r.is_new_class for r in records),
         )
-        # _validate checks that retries follow prefixes of the same index order
-        # in each phase. The longest witnessed prefix contains every shorter
-        # one's requirements. A validated candidate witnesses both full orders.
-        backward = max((a.backward for a in result.attempts), key=len, default=())
-        forward = max((a.forward for a in result.attempts), key=len, default=())
-        for phase, trace in (("construction", backward), ("forward", forward)):
-            if not trace:
-                continue
-            requirements = _requirements(tuple(path[s.index] for s in trace))
+        visits = [
+            (
+                phase,
+                _requirements(tuple(path[s.index] for s in trace)),
+                a.failure is None,
+            )
+            for a in result.attempts
+            for phase, trace in (("construction", a.backward), ("forward", a.forward))
+        ]
+        for phase, requirements, success in visits:
             self._phases[phase].attempted.update(requirements)
-            if stats.valid_candidates:
+            if success:
                 self._phases[phase].succeeded.update(requirements)
-        self._paths_succeeded += int(stats.valid_candidates > 0)
-        self._branches_used += stats.branches_used
-        self._forward_calls += stats.forward_calls
-        self._valid_candidates += stats.valid_candidates
         self._rows[path] = stats
         for start in range(len(path) + 1):
             self._counts[len(path), path[start:]] += 1
@@ -477,20 +466,19 @@ class CoverageTracker:
 
     def report(self) -> CoverageReport:
         if self._cached is None:
-            original = int(self._original is not None)
-            unique = len(self._keys) - original
+            rows = tuple(self._rows.values())
             self._cached = CoverageReport(
-                self._phases["construction"].snapshot(self._totals),
-                self._phases["forward"].snapshot(self._totals),
-                len(self._rows),
-                self._paths_succeeded,
-                self._branches_used,
-                self._forward_calls,
-                self._valid_candidates,
-                self._valid_candidates - unique,
-                unique,
-                len(self._classes) - original,
-                tuple(self._rows.values()),
+                self._phases["construction"].snapshot(),
+                self._phases["forward"].snapshot(),
+                len(rows),
+                sum(r.valid_candidates > 0 for r in rows),
+                sum(r.branches_used for r in rows),
+                sum(r.forward_calls for r in rows),
+                sum(r.valid_candidates for r in rows),
+                sum(r.duplicate_keys for r in rows),
+                sum(r.new_keys for r in rows),
+                sum(r.new_classes for r in rows),
+                rows,
             )
         return self._cached
 
