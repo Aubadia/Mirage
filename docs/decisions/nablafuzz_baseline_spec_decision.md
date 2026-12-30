@@ -120,10 +120,50 @@ use. No runner, CLI implementation, dependency change or experiment is in scope.
   remove. Keep all historical evidence. No code, package, tests, baseline
   files or generated experiment artifacts are part of this change.
 
+## Independent review
+
+A fresh reviewer traced the adapter, oracle and range contracts against
+the imported code and tests. The review identified two ways an apparent
+representation effect could be confounded. The second-order generator draws
+another seed, and a filter neighbor bypasses `CopyInputs` during numerical
+differentiation. In the controlled study share the second draw only where
+the native gate permits it. Retain unmatched results and unverified filters
+as native outcomes without attributing them to the changed representation.
+
+The review also clarified that disabling Mirage leaves native generation
+enabled. Treat AD modes as detection sources for an identical symptom.
+The example changing both Jacobians now alters captured evidence only,
+since a live numerical check could catch that error. Equal counts across
+partitions require uninterrupted work. An added filter time limit must
+be identified separately from native execution.
+
 ## Verification
 
-The existing environment lacked pytest. `uv run --no-sync pytest tests`
-could not start it. With a temporary uv overlay of the locked testing
-packages, all 11 existing tests passed before the spec changes. The first
-staged tree passed repository checks, link and anchor checks and Python
-syntax checks on the two new interface blocks.
+- The environment lacked pytest. The initial `uv run --no-sync pytest`
+  invocation could not start. Using the locked test packages in a temporary
+  uv environment, the command below passed all 11 tests before edits,
+  after the specification changes and after review (7.03, 7.80 and 5.02
+  seconds). These tests exercise the installed console entry point and
+  repository rules. No new Python behavior was introduced.
+
+```sh
+uv run --no-sync --with pytest==9.2.0 --with pytest-cov==7.1.0 --with pytest-mock==3.17.0 --with hypothesis==6.170.17 pytest tests --hypothesis-profile=ci --cov=mirage --cov-report=term-missing -q
+```
+
+- `python3 scripts/repository_checks.py staged` and `git diff --cached --check`
+  passed for the staged revisions. `python3 scripts/repository_checks.py range acaf637e HEAD`
+  passed through `5854a027`. The first link scan of the replacement parallel
+  contract found two stale anchors in the old milestone. After retirement
+  a Python scan checked all 91 local links across nine specifications,
+  parsed three Python interface blocks with `ast.parse` and found no
+  remaining milestone, Centaur or separate gradient execution references.
+- The four-CPU example passed `bash -n`. A command stub returned 0 on
+  success and 1 on either a list failure or one range failure. A Python
+  check confirmed the displayed 1,094-API split and no gaps or overlap
+  for all 40,000 combinations of 1–200 APIs and 1–200 CPUs. Reading
+  `ResType` confirmed 18 labels and 37 summary fields.
+- `git diff --exit-code acaf637e -- src tests baseline pyproject.toml uv.lock`
+  passed. Only the requested specifications and this log changed. The
+  proposed CLI defaults, invalid bounds, live recovery and two-build
+  comparisons remain acceptance criteria for implementation after human
+  review. No port, deployment, formal experiment or Notion update was made.

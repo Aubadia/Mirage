@@ -167,9 +167,10 @@ analytic derivative, a higher-precision computation or independent numerical
 differences. Record the evidence and cost of each decision. A filter pass
 alone cannot confirm a defect.
 
-Group similar symptoms by API, element type, mode, representation properties
-and error pattern. Keep the first occurrence, representative evidence, counts
-and every detection source. Preserve a separate representative for a
+A **signature** groups similar symptoms by API, element type, representation
+properties, affected coordinates and error pattern. Keep the first occurrence,
+representative evidence, counts and every detecting mode and check.
+Preserve a separate representative for a
 different signature. Only merge confirmed findings on evidence of a shared
 cause. One API can have several causes and one cause can span APIs. Keep
 known rediscoveries separate from new defects. Audit a reproducible sample of

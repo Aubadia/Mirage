@@ -21,11 +21,16 @@ behavior. They do not describe an installed integration.
   derivatives, starting from inputs in forward mode or outputs in reverse
   mode. A **Jacobian** is the matrix of partial derivatives of outputs with
   respect to inputs. Numerical differentiation estimates derivatives using
-  nearby input values. Second-order testing differentiates a gradient function.
+  nearby input values. A **gradient** collects the derivatives of a scalar
+  with respect to its inputs. Second-order testing differentiates a gradient
+  function.
 - An **oracle** judges results against an expected property. The native oracle
   compares execution modes for one representation. The [Representation Oracle
   (RO)](oracle.md) compares the same mode across two representations. The
   **adapter** connects NablaFuzz to Mirage and supplies observations to both.
+  A **filter** reviews a candidate discrepancy for possible numerical
+  explanations. A **pilot** is a small trial to validate the experiment
+  before selecting the formal limits.
 
 Use the PyTorch implementation from the [imported source](../baseline/NablaFuzz/README.md)
 at [b65693b00229c34e4f193e7f25ef70bb7f17ae5c](https://github.com/ise-uiuc/NablaFuzz/tree/b65693b00229c34e4f193e7f25ef70bb7f17ae5c).
@@ -46,8 +51,8 @@ this experiment.
 | Original on PyTorch 1.11.0 CPU | Follow the [upstream requirements](../baseline/NablaFuzz/requirements.txt). Compare the untouched tool with the adapter observing the same cases without representation changes. |
 | Comparison on PyTorch 2.15.0 CPU | Use the same reviewed compatibility changes on both sides, with identical Python, PyTorch build, libraries, hardware and numerical settings. Compare the port alone and through the observing adapter. |
 
-Record the port's code
-revision, patch, environment and deviations. Check imports, generated names
+Record the port's code revision, patch, environment and deviations.
+Check imports, generated names
 shared across Python execution scopes, AD helpers and the removed
 `check_sparse_nnz` argument in [NDCheck](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/helper_torch.py#L323-L345).
 Verify behavior on ordinary tensors and explicitly report unsupported
@@ -82,7 +87,8 @@ or compare an original 1.11.0 run against Mirage on 2.15.0.
    direct execution. When both pass, compare their Jacobians. Preserve early
    exits and numerical checks for each remaining passing direction.
 4. Only a first-order pair of passes enters the [second test](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_adtest.py#L209-L265).
-   It generates inputs again and tests the function returned by `Grad`.
+   It [draws another seed](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/classes/torch_api.py#L821-L841),
+   generates inputs again and tests the function returned by `Grad`.
    Give this material its own identity under the parent case. Preserve the
    original gate on each side. Never treat regenerated inputs as the original
    point. A mutation applies there only if independently validated for those
@@ -186,7 +192,8 @@ class NablaFuzzAdapter:
 
 The adapter owns the execution order and calls the RO on eligible captured
 pairs. The scheduler only assigns work and provides recovery storage.
-`mutation=False` leaves native inputs, classifications and call order intact.
+`mutation=False` disables only Mirage representation changes. Keep the
+native generator's `mutate=True`, its classifications and its call order.
 A failed integration must retain the last verified evidence separately from
 the target outcome.
 
@@ -217,7 +224,8 @@ tensor even after a successful search.
    Record the state after reconstruction and the state at entry. Verify
    the actual representation difference from the corresponding reference.
    Compare the actual logical directions and random draws where relevant.
-   Identical seeds alone cannot establish equality. The call boundary only observes. Overwriting the input there can erase
+   Identical seeds alone cannot establish equality. Observe without changing
+   arguments at the call boundary. Overwriting the input there can erase
    derivative information or numerical perturbations.
 
 | Mode | Additional checks |
@@ -228,7 +236,16 @@ tensor even after a successful search.
 | Numerical (`NDCheck`) | Preserve higher precision and both sides of each numerical perturbation. Check layout relative to the converted inputs. Exclude unsupported overlap from numerical evidence. |
 | Second order and filtering | Bind the actual generated program and current inputs. Validate the representation again, including any neighboring values used by the filter. |
 
-A wrapper may itself introduce a view. Record it on both sides. Only credit
+The [stability filter](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/helper_torch.py#L94-L127)
+computes a nearby input with `tensor.clone() + delta`. It calls `CopyInputs`
+for the value but passes that nearby input directly to
+`get_numerical_jacobian`. Inspect the calls inside this helper too. Preserve
+the native filter result if its layout changes or cannot be verified.
+Exclude that result as evidence of stability under the changed
+representation and request independent review.
+
+The generated function may itself introduce a view, a tensor interpreting
+another tensor's storage. Record it on both sides. Only credit
 a change that survives at entry and can be attributed to the recipe.
 If it disappears, record `representation_lost` for that mode. If the
 expected state cannot be established, skip that comparison with a reason.
@@ -258,7 +275,8 @@ mutants share a reference.
   operational totals. Exclude them from claims about that change. Require
   evidence for every contributing call of the claimed check.
 - Follow [numerical decisions](oracle.md#fr-3--numerical-decisions) and
-  [review](oracle.md#fr-4--review-and-attribution). Count independent verified causes, retain all
+  [review](oracle.md#fr-4--review-and-attribution). Count independent
+  verified causes, retain all
   detecting modes and report overlaps and losses as well as additions.
   Audit filtered results, including finite discrepancies. Never classify
   the remaining unreviewed cases as false positives.
@@ -302,6 +320,14 @@ state, ignoring draw indices. Preserve failed and duplicate draw counts and
 shortfalls. Select without looking at verdicts. Describe input size, finite
 values, element type, differentiability and supported modes. Include large
 and unstable cases in their own reported groups when present.
+
+For each source, freeze the second-order program, inputs and random state
+on the first eligible draw. Reuse this material for all eligible sides,
+strategies and budgets in this controlled study. Keep the native first-order
+gate independent on each side. If only one side qualifies or the second
+inputs cannot be matched, retain its native outcome and exclude the
+unpaired result from representation-only attribution. In the end-to-end
+study keep native draws and report them as part of the whole workflow.
 
 Run the originals first so that all selected sources receive attention.
 Then visit one eligible primary per source in source order, repeating until
@@ -413,5 +439,7 @@ regenerating inputs or searching again.
 | FR-1–2 | Check both builds against their own native results. Exercise a crash, unstable repeats, NaNs, skipped inputs, a failed numerical check and the two-pass gate. Verify the actual second program and all four filter directories. |
 | FR-3–4 | Observe all ten stable direct calls on fresh storage, the reverse and forward derivative calls, numerical perturbations and filter calls. A forced contiguous copy at entry records loss. Failed injection leaves native bindings and the next case intact. |
 | FR-4–5 | Test repeated arguments, shared views, deferred flags and multiple outputs. For an expanded zero-stride input retain verified reverse evidence even when a forward or numerical check is unavailable. Count no extra calls when enabling RO. |
-| FR-5 | Inject a shared error in both derivative modes only on the mutant. Check that RO-Jacobian alone detects it. Repeated signatures count as observations of one verified cause. |
-| FR-6 | With 100 distinct sources select five for depth. Confirm 16/8 and 256/32 separately. Include an API with no inputs and a timeout. Match source order, seeds, actual call counts and initial learning state across repeated runs with different CPU ranges. |
+| FR-2, FR-5 | Give two sides different second-order inputs or let only one side reach the gate. Preserve native findings without crediting the change in representation. |
+| FR-4 | Force layout loss only on a filter neighbor's numerical call. Keep the filter label and flag the missing stability evidence. |
+| FR-5 | In a comparator test, alter both captured mutant Jacobians after native testing. Only RO-Jacobian flags the injected change. In a live run preserve any native numerical detections too. |
+| FR-6 | With 100 distinct sources select five for depth. Confirm 16/8 and 256/32 separately. Match order, seeds, calls and initial learning state across CPU ranges in uninterrupted runs. Include an API with no inputs and a timeout. Mark incomplete work separately. |
