@@ -85,6 +85,41 @@ use. No runner, CLI implementation, dependency change or experiment is in scope.
   The pilot must still set the group sizes, safety limits and analysis
   budgets. The 2.15.0 port needs independent validation.
 
+## Parallel execution decisions
+
+- [Parallel Execution](../../specs/parallel_execution.md) specifies
+  `mirage nabla-fuzz --api-start I --api-end J` with both endpoints included.
+  Number from 1 to match upstream progress reporting. The list can be frozen
+  with `--list-apis`. Its content, the plan and the item identity survive
+  repartitioning. A new unconfigured root runs the native CPU baseline.
+  Both comparison workflows need a prepared plan. The actual installed
+  `mirage:main` remains a placeholder.
+- Each range needs a private working directory and per-item ownership.
+  Concurrent writers would race over `temp.py`, reset filter summaries or
+  mix native counts. Keep 37 native fields and raw tuples. Count cases from
+  stable IDs since one pair of different labels can increment two columns.
+  Filter every applicable program in isolation before selecting category
+  representatives. This saves permanent space but needs temporary capacity.
+- Treat the two checkpoints as recovery data. Keep the bounded journal and
+  active validated groups until committed, including work needed by the
+  preceding checkpoint. Compact success records share reconstruction data.
+  An audit sample and representative evidence guard against grouping distinct
+  failures and against unreproducible program files.
+
+## Retire the milestone
+
+- Remove `specs/milestone.md` with the new Parallel Execution contract.
+  The two old links into its environment and crash-recovery sections would
+  otherwise break. Git retains the prior design. Redirect only dependent
+  clauses of Architecture and Path Explorer. The Registry's single wording
+  change makes its gradient variables part of native differentiation.
+  Its active-group checkpoint obligation remains. No search algorithm,
+  coverage definition, tensor state or transformation rule changed.
+- The artifact audit found upstream sources, database material and the
+  NablaFuzz guide in use. There were no superseded campaign outputs to
+  remove. Keep all historical evidence. No code, package, tests, baseline
+  files or generated experiment artifacts are part of this change.
+
 ## Verification
 
 The existing environment lacked pytest. `uv run --no-sync pytest tests`

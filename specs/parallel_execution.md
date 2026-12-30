@@ -1,436 +1,304 @@
 # Parallel Execution
 
-## Summary
+Review draft. Divide [NablaFuzz](nabla_fuzz.md) testing on the host
+processor (CPU) by target function, method or module (API). Each invocation
+can run on a separate CPU. All tests and comparisons in this study use CPU
+inputs. There is no graphics processor (GPU) stage.
 
-Run the same frozen Centaur corpus on **PyTorch 2.7.1** and **PyTorch 2.15.0** on Nano4. For each API run Centaur and the seven Mirage strategies once per release. Schedule items concurrently. Inside one item, use the sequential [`CentaurAdapter.run` contract](milestone.md#adapter-interface) with a private Engine, strategy and journal. Resume from shared storage after interruption.
+## Units of work
 
-The [Milestone](milestone.md) owns test selection within a case, Oracle behavior, replay and RQ1–RQ3. This specification owns campaign preparation, resource selection, scheduling, progress, durable evidence and recovery. Only pilot runs sample the corpus.
+- An **experiment** fixes the tool and library revisions, input database,
+  API list, execution limits and study settings. A **configuration** selects
+  a workflow, search policy and budget from the
+  [comparison design](nabla_fuzz.md#fr-6--reproducible-comparisons).
+- A **seed** initializes the random choices of one repetition. An **item**
+  is one configuration, seed and API within an experiment. Its identity
+  never includes the CPU number, process ID or range.
+- A **source** contains the generated function and concrete inputs. A
+  **mutant** changes how an input is stored (its representation) while
+  preserving its logical values. A **case** tests one original or one
+  mutant, including the automatic differentiation (AD) checks that compute and compare
+  derivatives. A gradient collects the derivatives of a scalar with respect
+  to its inputs. A second-order check differentiates a gradient function.
+- A **worker** is an isolated process testing one item. A **checkpoint**
+  is the saved state for resuming work. A **commit** makes one unit of
+  progress durable, so that a restart can identify it exactly once.
+  **Replay** reconstructs a selected case for verification outside the run.
+- A **fingerprint** is a short identifier computed from content. Use it
+  to check that workers read the same data. A **range supervisor** is the
+  process that launches workers and collects their results for one range.
 
-## Terms
+## FR-1 — Select a range from a fixed list
 
-| Term | Meaning |
-| --- | --- |
-| Campaign | A frozen configuration, corpus index, two environment records, placement manifest and outputs. Pilot runs have separate identities. |
-| Item | One `(torch_version, configuration, api)` with fixed search seed 42 where applicable. The unit of isolation, placement and recovery. |
-| Node task | A Slurm array task assigned one node and a fixed queue of items. |
-| GPU step | One `srun` step assigned one GPU and its host CPUs. |
-| Slot | One of `workers_per_gpu` concurrent item processes supervised within a step. A slot serves one item at a time. |
-| Case | An original input or one eligible mutation. A case may involve several device executions, comparisons and VJP calls. |
-| Device execution | One actual device-specific forward attempt under the [Milestone counting rules](milestone.md#evaluation-metrics). An early CPU exit can leave CUDA unattempted. |
-| Commit | A durable, uniquely identified record with complete referenced evidence. Progress messages do not establish completion. |
+The proposed command-line interface extends `mirage` with `nabla-fuzz`.
+It leaves the upstream scripts unchanged. Select one repetition per
+invocation. In normal runs process each configuration assigned by the
+experiment in recorded order, with a fresh worker per item.
 
-## Configurations
-
-Use the following matrix **separately in each environment**. The configuration name determines the flags. Unused settings have no effect. All Mirage configurations use the same vocabulary, branch policy, limits, original order and Oracle modes.
-
-| Configuration | Strategy | `guided` | `suffix_depth` | Bandit `coverage_guidance` | Observations |
-| --- | --- | --- | --- | --- | --- |
-| `centaur` | No mutation | — | — | — | CO on originals |
-| `mirage-random` | Uniform Random | False | — | — | CO and RO |
-| `mirage-greedy` | Greedy PAIRWISE | True | — | — | CO and RO |
-| `mirage-bandit-1` | Bandit | True | 1 | True | CO and RO |
-| `mirage-bandit-2` | Bandit | True | 2 capped at path length | True | CO and RO |
-| `mirage-bandit-full` | Bandit | True | `full` | True | CO and RO |
-| `mirage-wo-coverage` | Bandit | True | `adaptive` | False | CO and RO |
-| `mirage` | Bandit | True | `adaptive` | True | CO and RO |
-
-For $A$ included APIs the formal manifest has $2\times8\times A=16A$ items. The baseline runs once per API per build, with no search. `mirage-wo-coverage` disables only the forward-gain tie-breaker. Every Mirage run records actual coverage and both RO verdicts.
-
-Compute **Mirage w/o RO** and **Mirage w/o CO** offline by filtering the corresponding `mirage` item's traces. They have no manifest entries, extra calls, runtime or throughput. Use [per-release, per-API CO budgets](milestone.md#rq1-and-rq2--mutation-and-oracle-configurations) for RQ1. Retain separate source flags for RQ2. Use the seven actual search runs for RQ3. Keep version-specific counts, skips, budgets and confirmed-bug unions separate.
-
-## Requirements
-
-### FR-1 — Campaign configuration
-
-Before launch, freeze the resolved values, including pilot decisions, content checksums and exact environment identities. A change to a frozen setting or input requires a new campaign. A resubmission uses the same manifest. Keep process and submission IDs in execution metadata.
-
-```python
-from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path as FilePath
-from typing import Literal
-
-# TorchVersion, MutationConfig and RunJournal are defined in Milestone FR-1.
-ProgressPhase = Literal[
-    "materialization",
-    "mutation",
-    "original_execution",
-    "gradient_execution",
-    "comparison",
-    "checkpoint",
-]
-
-
-@dataclass(frozen=True)
-class CampaignConfig:
-    """Resolved configuration. File references are frozen with their checksums."""
-
-    name: str
-    api_list: FilePath
-    excluded_apis: tuple[str, ...]
-    corpus_index: FilePath
-    search_policy: FilePath
-    environments: Mapping[TorchVersion, FilePath]
-    nodes: int
-    gpus_per_node: int
-    workers_per_gpu: int
-    gpu_memory_gib: float
-    heartbeat_interval_seconds: float
-    heartbeat_timeout_seconds: float
-    progress_timeout_seconds: Mapping[ProgressPhase, float]
-    placement: Literal["B1", "B2"]
-    output_root: FilePath
-    pilot_evidence: FilePath | None = None
-    versions: tuple[TorchVersion, ...] = ("2.7.1", "2.15.0")
-    seed: int = 42
-    sampling_seed: int = 0
-    pilot: bool = False
-    max_cases_per_api: int | None = None
-    max_length: int = 5
-    path_budget: int = 256
-    parameter_budget: int = 32
-    paths_per_target: int | None = None
-    threads_per_worker: int = 1
-    max_restarts: int = 10
-```
-
-Require both releases, the eight configurations and search seed 42 in a formal campaign. Require distinct environment fingerprints, a path-safe campaign name, a shared output root, positive capacities and timeouts, all six phases, heartbeat interval below its timeout and a nonnegative restart limit. Freeze copies of the mappings. Validate mutation settings under [FR-1 of the Milestone](milestone.md#mutation-interface). Reject a formal case cap or missing pilot evidence before launch. Pilot runs may omit prior evidence and use a limited API list and provisional resource and placement settings. Record these choices in the pilot manifest.
-
-The checksummed `search_policy` freezes the transformation vocabulary, ordered candidate rules, deterministic fills and [Registry alias search](transformation_registry.md#joint-reconstruction-fr-1-fr-4-fr-5) storage and work limits. Apply one policy to all searches. Validate the policy and its digest at startup and on recovery. An unavailable operation in one build must be recorded explicitly.
-
-### FR-2 — Manifest and placement
-
-```python
-@dataclass(frozen=True)
-class Item:
-    """The campaign supplies the fixed seed and exact build for this release."""
-
-    torch_version: TorchVersion
-    configuration: str
-    api: str
-
-    def item_id(self) -> str:
-        """Return '<torch_version>/<configuration>/<api>' using validated components."""
-        ...
-
-
-def build_manifest(config: CampaignConfig) -> list[tuple[Item, int]]:
-    """Assign each included item once to a zero-based node by frozen LPT order.
-
-    Raise ValueError for duplicate APIs, unsafe names, invalid settings or
-    mismatched corpus, environment or scheduling evidence. Missing files raise
-    FileNotFoundError. Return the ordered manifest without launching processes.
-    """
-    ...
-```
-
-Resolve the target list and exclusions once for both releases. Default exclusions for APIs that change global settings are `torch.manual_seed`, `torch.set_default_device`, `torch.set_default_dtype`, `torch.set_default_tensor_type`, `torch.set_flush_denormal`, `torch.set_grad_enabled` and `torch.set_num_threads`. Ignore exclusions absent from the list. Reject duplicate names and path separators. Record API availability separately for each release. Keep an unavailable API's item with an explicit unsupported outcome and zero calls. Never silently shrink the other release's corpus or label an unavailable API as a pass.
-
-Use the [pilot cost model](#placement-and-wall-time) to sort by decreasing estimated work. Break ties by `item_id()`. In that order assign each item to the node with the least accumulated estimated work, breaking ties by node index. Save each weight, node index and position in its queue. This is longest processing time first (LPT). Preserve each queue across submissions. Slots may finish in different orders. Analysis uses the recorded order within each item.
-
-### FR-3 — Case sampling
-
-Prepare the common corpus once with the pinned, unmodified Centaur input generator. For every API, read each original record in stable signature and source order. Preserve its corpus ID, original index, signature variant, abstract data and original concretization seed when provided. Follow [Centaur's recorded-seed replay](https://github.com/ncsu-swat/centaur/blob/2d72c5bc7b095d456c606210f4d2156e40a0799f/eval/oracle.py#L361-L371). If starting from abstract inputs, record the generation settings and concrete choices. Never replace a source seed with the search seed.
-
-Freeze portable concrete inputs **before** device-specific `get_input()`. Preserve nested structure, dtypes, shapes, exact value bytes and required sharing information. Hash the serialized data and metadata. Save the preparation environment and per-case checksums with the corpus index. Verify checksums on load and materialized logical inputs and relationships at the API boundary. An input artifact mismatch invalidates the run. Version-specific unsupported cases remain visible. All items and restarts read the same artifacts.
-
-```python
-def select_cases(api: str, corpus_size: int, config: CampaignConfig) -> list[int]:
-    """Return distinct source indices in increasing order, possibly empty.
-
-    Return all indices for a formal run or an uncapped pilot. For a capped
-    pilot rank i by SHA-256 of [sampling_seed, api, i], breaking ties by i.
-    Keep the lowest min(corpus_size, max_cases_per_api) ranks, then sort by i.
-    Raise ValueError for negative size, a nonpositive cap or a formal cap.
-    """
-    ...
-```
-
-Use [D2](#d2--hash-ordering) for encoding. Save the selected IDs once per API. All pilot configurations, versions and worker counts use identical samples when compared. A change of sampling seed can yield the same subset. In formal runs include **every** source record, including records that later prove inapplicable.
-
-### FR-4 — Node launcher and slots
-
-Each node task reads its frozen queue and starts one GPU step per assigned GPU. Each step requests one task, one GPU and `workers_per_gpu × threads_per_worker + 1` CPUs. Check the allocation against the manifest. Reject a step if total allocator limits plus the measured headroom exceed device capacity. Respect [Slurm GPU visibility](https://slurm.schedmd.com/gres.html) and verify that each item process sees its assigned device as `cuda:0`. Record the physical GPU UUID separately.
-
-Each step supervises `workers_per_gpu` slots. A free slot claims the next unfinished item in the node queue and starts a new process in its pinned environment. Resolve simultaneous requests by GPU and slot index. Set `OMP_NUM_THREADS` and `MKL_NUM_THREADS` before importing numerical libraries. Set `torch.set_num_threads(threads_per_worker)` at startup. Check the runtime build against the manifest before loading any checkpoint.
-
-Use an atomic claim on shared storage per item, including the owning Slurm job, node task and attempt identity. A node-local queue is a cache. Permit one active writer and reject stale owners on publication. Reclaim a stale claim only after establishing that the former owner has stopped. Release the claim after durable completion or a clean stop. Repeated or overlapping submissions must never publish competing histories.
-
-### FR-5 — Item execution
-
-The item process calls [`CentaurAdapter.run`](milestone.md#adapter-interface) once for the selected ordered corpus or its resumption. Pass the campaign journal and the appropriate flags. `run` owns the original, CPU mutations, CUDA mutations, reference selection and both RO modes. Respect Centaur's early exits. Use a fresh Engine per item with no cross-item learning. Only a compatible restart restores its state. The [Path Explorer](path_explorer.md) still uses distinct transformations within a path. Each path can return multiple groups. Test every eligible new key, with no variant count cap.
-
-- Record all reached operations, including attempts on the device opposite to the injected mutation. Track test cases, device executions, CO evaluations, RO forward and backward evaluations and VJP calls separately. Record the role of each call so RQ1 can isolate Centaur's own branches. Reused observations reference an existing execution ID.
-- Apply [D2](#d2--hash-ordering) without changing corpus values or search history. Match reference and mutant RNG and settings within each pair. Preserve the actual states seen at target entry and restore hooks and RNG on exit.
-- Synchronize CUDA work in the responsible process before marking that phase successful. Include mutation, original and gradient execution as applicable. Record the last evidenced phase, target reachability and any delayed error. An error at synchronization does not prove which kernel failed.
-- Classify a known CPU or GPU out-of-memory failure as `infra_error`, retaining the raw exception and any Centaur result. Isolate fatal CUDA errors in a fresh process before continuing. Consult [FR-6](#fr-6--crash-recovery) for incomplete work.
-
-The configured GPU memory fraction is `gpu_memory_gib × 2**30 / visible_device_bytes`. Apply it using `torch.cuda.set_per_process_memory_fraction`. This limits the PyTorch caching allocator ([2.7.1](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/cuda/memory.py#L165-L187), [2.15.0](https://docs.pytorch.org/docs/2.15/generated/torch.cuda.memory.set_per_process_memory_fraction.html)). It reserves no exclusive capacity. Check aggregate peaks including contexts and non-allocator use, leaving measured headroom.
-
-### FR-6 — Crash recovery
-
-**Two independent monitors.** A heartbeat reports process liveness. A separate progress clock measures time since the last meaningful event in the current phase. Only a real advance resets that clock. For a nested checkpoint, account for storage time separately and resume the preceding work clock. A timer tick, polling the same operation or starting another write of unchanged data cannot keep stalled work alive.
-
-| Phase | Examples of progress |
-| --- | --- |
-| `materialization` | Verified a case, materialized a device group |
-| `mutation` | Advanced a backward branch or alias search, saved a candidate, committed a path or primary |
-| `original_execution` | Entered a device branch, reached the API, captured its output or terminal exception |
-| `gradient_execution` | Completed a forward, persisted cotangents, finished a VJP |
-| `comparison` | Finished a comparison or recorded a reasoned skip |
-| `checkpoint` | Durably wrote an artifact or published a commit |
-
-A missed heartbeat deadline **or** an expired phase deadline triggers `timeout`, even when the other monitor is healthy. Record the triggering clock and last operation. Stop the process group before recovery. A fatal signal or unexpected worker exit requires the supervisor to inspect the journal. Treat a controlled Slurm stop as a scheduling event.
-
-**Durability.** Use the shared [item directory](#d5--files) and the Milestone `RunJournal`. Before entering a potentially fatal operation, persist its identity, replay inputs and a start record. A start records intent. Charge a device or VJP call only with evidence of entry. Record phase and branch transitions separately. Use the following commit points.
-
-| Boundary | Evidence to commit | Recovery action |
+| Argument | Default | Meaning |
 | --- | --- | --- |
-| In-progress primary | Issued paths, their immutable decisions, attempts and [validated groups](transformation_registry.md#fr-1--execute-path) before backtracking | Resolve an interrupted path once using surviving evidence. Preserve validated candidates. Charge the path and omit its posterior update. |
-| Completed primary with a healthy strategy | Entire `MutationResult`, first-seen groups, replay descriptors, duplicate links, coverage, guidance and matching exported strategy state | Restore the completed search and enumerate its remaining groups directly, including when zero variants survived. |
-| Strategy feedback error | Retained groups, report and `strategy_error` without a strategy snapshot | Drain eligible saved groups, mark the remaining search incomplete and finalize as `integration_error`. Never resume learning. |
-| Device execution | Actual inputs, outputs, status, cost and role for a completed or interrupted device attempt | Load the frozen observation, including the original reference. Never issue that call again. |
-| VJP or Oracle decision | Each VJP outcome, the CO return and the pair of RO decisions have separate commit points | Keep the original forward pair through gradient work. Use [Milestone comparison timing](milestone.md#observation-and-comparison-interface) to commit the two RO decisions together once both modes resolve. |
-| Test case | Final references to all applicable execution, skip and comparison records | Advance the case cursor. A case is complete only after its required evidence is durable. |
+| `--list-apis` | off | Freeze or read the list, print one-based index and API name for all entries, then exit before testing. |
+| `--api-start I` | 1 | First API to include |
+| `--api-end J` | Number of APIs | Last API to include |
+| `--num K` | 1000 | Positive integer generation-attempt cap per API, independent of the representation search budget |
+| `--seed S` | 42 | Nonnegative integer repetition seed |
+| `--output DIR` | `results/nabla_fuzz` | Shared experiment root for the cooperating processes |
 
-Full search snapshots occur at **primary boundaries**. While a primary is open, journal the evidence above without serializing the full tracker after every path. Restore the last completed primary's strategy snapshot or start empty. Within the unfinished primary reconstruct tracker sets, ordering state and learning from its committed events in order, using each observation once. Do not add another report to the recorded history. Recompute only unfinished bookkeeping and proceed with unseen paths. If evidence is insufficient for a consistent continuation, record the unobserved tail as incomplete. Never fabricate a posterior, drop surviving groups or redispatch the failed operation.
+Read the sorted `torch.*` names returned by
+[TorchDatabase.get_api_list](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/classes/database.py#L160-L177).
+Save the numbered names, database identity and a content fingerprint
+in `api_list.json`. Number the complete list before checking for inputs
+or support. A failed or unsupported API keeps its position.
 
-**No automatic retry.** When an operation has a durable start and no terminal record, inspect any surviving commits, then close the interrupted operation exactly once as `crash`, `timeout`, `infra_error` or a documented external interruption. Record unknown reachability or costs as unknown. If the original is missing, preserve independent comparisons and skip those requiring absent observations. A lost autograd graph cannot be recovered by rerunning the target. A completed forward observation survives a backward crash. Finalize unissued RO comparisons from the saved observations and terminal skip reasons. An interrupted comparison itself has no inferred verdict. Continue with the next eligible work in a fresh process. Reproduction is a separate triage activity outside campaign costs.
+Validate `1 <= I <= J <= N` for a nonempty list of length `N`. A singleton
+selects one API. Either bound can be omitted. Reject empty or duplicate
+lists, non-integers, invalid limits and list mode combined with a range.
+Print the offending setting and exit with an error before claiming work.
+Never truncate an invalid range. Missing inputs are item outcomes.
 
-The supervisor records its own evidence separately from Centaur's return. A signal following a branch-start event does not authorize inventing a `cpu_crash` or `gpu_crash` verdict. A storage failure can interrupt a checkpoint after the test completed. Verify the committed artifact set before classifying the outstanding operation. If the missing evidence prevents safe recovery, mark the item incomplete.
+Freeze the plan in `experiment.json` before running. Include the list
+fingerprint, database snapshot, revisions, settings, allowed repetitions,
+configuration names and order, sampling assignments and resource limits.
+A new root defaults to a native CPU run for the selected seed. For a paired
+study prepare the complete plan first. Listing alone fixes only the list.
+Publish each shared file once using exclusive creation of the finished
+file. Concurrent initializers must compare against the winner. Reject an
+unknown configuration, unlisted seed, changed list or mismatched settings.
+Changing only the partition does not change the experiment.
 
-Allow up to `max_restarts` replacement processes for unexpected worker failures. When the next restart would exceed this count, mark the item `poisoned` with the last durable records and remaining work. At a Slurm time warning stop claiming items, drain to a safe commit boundary if possible and release ownership. An unfinished item has no `DONE` marker. Subsequent submissions resume the same shared history on any compatible node. Planned resubmissions do not consume the crash restart budget.
+### Example with four CPUs
 
-### FR-7 — Outputs and resumption
+For a list of 1,094 APIs, the following invocations cover each index once.
+Use a shared output root and allocate one CPU to each range.
 
-Publish [typed records](#d4--records) and immutable artifacts under the shared campaign root. Acknowledging an execution or checkpoint requires durable artifact writes followed by an atomic commit of the record and its references. Identical commit IDs are idempotent. Conflicting contents are an integration error. Progress, a partial JSONL line or an unreferenced file is insufficient for recovery.
+```sh
+mirage nabla-fuzz --list-apis || exit 1
+mirage nabla-fuzz --api-start 1   --api-end 274  --seed 42 &
+first=$!
+mirage nabla-fuzz --api-start 275 --api-end 548  --seed 42 &
+second=$!
+mirage nabla-fuzz --api-start 549 --api-end 821  --seed 42 &
+third=$!
+mirage nabla-fuzz --api-start 822 --api-end 1094 --seed 42 &
+fourth=$!
+status=0
+for pid in "$first" "$second" "$third" "$fourth"
+do
+    wait "$pid" || status=1
+done
+exit "$status"
+```
 
-Before resuming, verify the campaign, corpus, item, seed, parameter policy, build and environment fingerprints. Restore only the verified committed prefix. Never load another configuration's or release's snapshot. A final `DONE` marker is published atomically after all referenced files and `item.json` are validated. Skip already finalized items. Distinguish `completed`, `unsupported`, `poisoned` and `integration_error` in the final status. A terminal marker identifies a finalized history, including any diagnosed missing work. Disclose incomplete records and exclusions in analysis.
+For `n > 0` CPUs, start `m = min(n, N)` processes. Let `q, r = divmod(N, m)`
+be the quotient and remainder. Give each of the first `r` processes
+`q + 1` consecutive APIs and each remaining process `q`. Start the next
+range at the preceding end plus one. This balances counts. Record elapsed
+times to reveal unequal workloads. Check each process's exit status and
+reconcile missing items before reporting completion.
 
-## Invariants
+## FR-2 — Own each item once
 
-- **INV-1 — Item determinism.** Given the same initial inputs, build, configuration and committed observations, search choices and logical order are reproducible. Record timing, resource failures and nondeterminism separately. Check equivalence in the pilot.
-- **INV-2 — Isolation.** No worker state, learning, mutable input, RNG stream or journal is shared between items. The frozen corpus is read-only.
-- **INV-3 — Shared cases.** Both releases and all configurations receive identical selected IDs, checksums and order, including IDs later reported unsupported.
-- **INV-4 — Sequential equivalence.** Without interruptions each item has the same search and observation semantics as sequential `CentaurAdapter.run` in its own environment.
-- **INV-5 — Crash recovery.** Each logical operation has at most one terminal commit. Preserve committed evidence, count only actual work and never retry a crashed test automatically. Interrupted searches may change subsequent learning.
-- **INV-6 — Infrastructure failures.** Infrastructure errors, unsupported cases, timeouts, interruptions and poisoned items never count as confirmed bugs. Reproduce and review target failures separately.
-- **INV-7 — Fixed resources.** Freeze the same slot count, CPU threads, memory policy, hardware class and timeout policy for both releases and every formal configuration.
+1. Claim every selected item before starting the range. Use exclusive
+   per-item ownership on the shared filesystem, with the machine, process
+   identity and launch token (a unique identifier for this launch). Claim
+   in stable order. On a conflict release only this launch's claims and
+   reject the range. Never rely on the directory name to detect overlap.
+2. Reuse completed items without re-executing them. Locate existing
+   progress by item across earlier range directories. Resume an unfinished
+   item only after verifying the prior owner has stopped. Deny writes from
+   obsolete owners. If ownership or filesystem guarantees are uncertain,
+   stop and report the affected items.
+3. Process APIs sequentially per range. Run one isolated child at a time
+   with one CPU thread for PyTorch and its numerical libraries. Set thread
+   limits before imports. Keep input material, working directory, temporary
+   files and random states isolated. Restrict generated code to its own
+   materials and resource limits. Keep database access in the trusted
+   generator. Never expose credentials to generated programs.
+4. A **primary** is the input tensor chosen for change. Start a fresh
+   engine and adapter per item. Preserve the study's
+   [source and primary order](nabla_fuzz.md#fr-6--reproducible-comparisons)
+   and [feedback order](representation_mutation_engine.md#fr-3--search-and-retention)
+   within it. Neither ownership nor the number of processes changes a
+   seed or decision.
+5. Apply the [recorded time limit](nabla_fuzz.md#end-to-end-comparison).
+   On termination close out the active case as interrupted with the
+   available evidence. Distinguish a process crash, timeout, infrastructure
+   failure and an expected target exception. A time limit ends the item.
+   Do not reset its budget on restart. Continue with independent items.
+   Return a nonzero exit status for incomplete work or infrastructure
+   failures. A recorded discrepancy alone does not fail the command.
 
-## Design
+## FR-3 — Keep NablaFuzz summaries and separate case counts
 
-### D1 — Process layout
-
-FR-2 and FR-4 use one node task per queue. Launchers and supervisors never import PyTorch. They select a worker environment by item, so even consecutive items in one slot can use different releases.
+Each process writes its own range directory. Use a private working directory
+for temporary scripts and the native filter. Only the range supervisor
+publishes summary files. A **segment** is the part of an item's history
+written by one launch. A later launch that inherits only part of an earlier
+range writes a new segment referring to prior commits. Never let separate
+processes update an old shared summary. Publish only one authoritative
+sequence per item.
 
 ```text
-Slurm array
-  node task i                         reads manifest queue i
-    GPU step 0                        owns one visible GPU
-      slot 0 → one fresh process      one item, sequential Adapter
-      ...
-      slot W-1 → one fresh process
-    ...
-    GPU step G-1                      owns a different GPU
+results/nabla_fuzz/
+  experiment.json
+  api_list.json
+  <configuration>/<seed>/<start>-<end>/
+    log.txt  log.csv  time.csv
+    temp.py  crash.log  test-run-crash.txt  test-run-timeout.txt
+    run-crash/  run-timeout/
+    <api>/
+      cases.jsonl  progress.json  progress.previous.json
+      grad-rev-fwd/  grad-nd/  status-rev/  status-fwd/
+      value-rev/  value-fwd/  grad/  ro-value/  ro-jacobian/
+      evidence/<case-id>/
+        metadata.json  mutation.json  inputs.pt  observations.pt
 ```
 
-With 24 nodes, 8 GPUs per node and $W=4$, at most 768 items run concurrently across **both** releases combined. Actual concurrency depends on allocation, available work and the [pilot](#pilot).
+Create optional files only when needed. Use the upstream
+[summary rules](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_adtest.py#L185-L265)
+and [batch driver names](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_test.py#L83-L144).
 
-### D2 — Hash ordering
-
-FR-3 and FR-5 use SHA-256 over UTF-8 JSON with `separators=(",", ":")` and `ensure_ascii=True`. Encode ordered paths and tensor slots as arrays of stable scalar values. Treat digests as unsigned big-endian integers. Never use Python's process-local `hash()`.
-
-| Purpose | Digest input | Use |
-| --- | --- | --- |
-| Pilot case selection | `[sampling_seed, api, original_index]` | Rank only, independent of search |
-| Search | `[42, api, corpus_id, device, primary]` | Full integer as `primary_seed` under [Explorer D1](path_explorer.md#d1--proposal-and-randomness-fr-0-fr-1) |
-| API execution | `["exec-rng", api, corpus_id]` | Same starting state for the original and its mutations |
-| Upstream gradient | `["upstream", api, corpus_id, device, primary, path, attempt_index, output_path]` | Dedicated generator, identical saved values for both sides of a pair |
-
-Keep worker position, restart count, release, configuration and reference/mutant role out of these coordinates. Equal seeds do not guarantee equal draws across builds. In a formal run pass 42 to the Mirage strategy once. The recorded source seed drives Centaur concretization. Neither pilot sampling nor execution advances a search RNG.
-
-For execution use the full digest for Python, the first four bytes for a legacy NumPy seed and the first eight for [PyTorch](https://docs.pytorch.org/docs/2.15/generated/torch.manual_seed.html), including the dedicated upstream generator. Snapshot and restore caller states. Set the execution state before each original-mode `oracle_diff()` invocation, preserving Centaur's own state transitions between branches. For extra references and gradient pairs restore matching device-specific entry states. Verify the actual states at the API boundary. If a match is impossible, record a reasoned RO skip. Store the actual upstream tensors for replay.
-
-### D3 — Item loop
-
-FR-5 and FR-6 use the same entry point for a new item and a replacement process. Verify the environment, acquire the committed journal and open the ordered frozen cases. Resolve the [configuration table](#configurations) and shared limits into `MutationConfig`. The Centaur row leaves the Engine unused.
-
-```python
-engine = Engine(strategy_seed=config.seed)
-adapter = CentaurAdapter(engine, mutation_config)
-search = item.configuration != "centaur"
-for result in adapter.run(
-    item.api,
-    mutation=search,
-    co=True,
-    ro=search,
-    cases=frozen_cases,
-    journal=journal,
-):
-    notify_supervisor(case_id(result.case))  # The Adapter has committed the result.
-```
-
-The Adapter consumes the original, then CPU and CUDA mutations in [Milestone order](milestone.md#d2--execution-and-replay-fr-1-fr-2). It registers progress and commit points during execution, including events before the first yield. A notification carries only the [case ID](#d4--records). Losing it cannot cause another execution. Rebuild summaries from verified records after the iterator finishes or recovery stops.
-
-### D4 — Records
-
-FR-6 and FR-7 scope each `RunJournal` to a campaign and item. For each event record the logical ID, event type, sequence number, attempt owner, timestamps, elapsed duration and referenced artifact checksums. Encode structured ID components as canonical JSON strings for the journal's tuple keys.
-
-- **Case identity.** Use the source `corpus_id` and kind. An original has no mutation coordinates. A mutation adds injection device, primary, ordered path, validated attempt index and representation key. Two retained groups from one path have different identities. Keep the ordinal as scheduling evidence only.
-- **Execution identity.** Extend the case with mode, role, actual device and invocation index. Distinguish each CO device branch, an extra RO reference in original mode, a gradient reference and a gradient mutant. A VJP references its own forward. A reused reference points to the original ID. Charge each observed call once.
-- **Comparison identity.** Use the case and `CO`, `RO forward` or `RO backward` with the requested device for RO, even if both observations are absent. Link the execution IDs, original Centaur return or RO status, reasons, effective tolerances and differences. Record an aborted CO call separately. Preserve both RO verdicts.
-
-| File | Committed contents |
+| Output | Contract |
 | --- | --- |
-| `exploration.jsonl` | Primary and path events, seeds, decisions, attempts, branch costs and terminations, observed class sets and update eligibility, new keys, duplicates, coverage and guidance. Include a summary for every explored primary, even with zero variants. |
-| `executions.jsonl` | Case submissions and completions, device and VJP starts and outcomes, actual input states, reachability, role, RNG, costs, exceptions and interruption evidence. Preserve exclusions and branches never entered without charging a call. |
-| `comparisons.jsonl` | CO invocations and outcomes, RO decisions, requested pairs, replay links and attribution evidence. A skip records its reason. |
-| `item.json` | Final status, remaining work, environment and corpus identities, placement, job and process history, physical devices, restart count, time by phase and measured totals. |
+| `log.txt` | Three lines per completed API. Write name, nonzero first-order counts and nonzero second-order counts. |
+| `log.csv` | One headerless comma-separated row per completed API. Write name and both sets of 18 integer counts, including zeros, in [ResType order](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/constant/returntypes.py). Never add Mirage columns. |
+| `time.csv` | API name and elapsed worker seconds per terminated item, including timeouts and crashes. Account separately for filtering and recovery. |
+| `temp.py` | Replace the active program before risky execution. Record its case ID, order and fingerprint in progress. Invalidate it before moving on. Never attach a previous program to a crash. |
+| Process failures | Write API names to the corresponding crash or timeout list. Keep the verified active program in `run-crash/` or `run-timeout/` when available. Save diagnostics in `crash.log`. Record missing evidence explicitly. |
 
-The records and their immutable artifacts reconstruct [Milestone results](milestone.md#observation-and-comparison-interface). For Milestone INV-10, persist the ordered path, concrete parameters, replayable group and associated observations, including results from interrupted searches. Keep a partial event as a partial event when no complete `TestResult` exists. Derive metrics from the committed history. A copied pointer, analysis projection or resubmission adds no execution.
+Count one native label once. For a pair, count equal labels once,
+merge `REV_STATUS` and `FWD_STATUS` into `STATUS`, otherwise count each
+non-`SKIP` label. A standalone `SKIP` counts. Preserve the upstream
+repeated status condition, so two distinct value failures stay separate.
+For example, `(PASS, ND_GRAD)` contributes two counts for one case.
+Keep the raw pair before counting. Never derive case totals, clean passes
+or unique defects by summing classification columns. Partial items remain
+visible separately from complete summaries.
 
-### D5 — Files
+## FR-4 — Retain compact results and reproducible exceptions
 
-FR-4, FR-6 and FR-7 use the shared `/work/asciibase64` filesystem visible from login and compute nodes. Keep every file needed to resume on that filesystem.
+### One line per case
 
-```text
-<output_root>/<name>/
-  campaign.json                 settings, exclusions, pilot decision and checksums
-  search_policy.json            ordered construction rules and reconstruction limits
-  environments/<version>.json   exact worker environment and preflight evidence
-  corpus/                       immutable index and concrete inputs or verified links
-  manifest.jsonl                item IDs, weights, nodes and queue positions
-  items/<version>/<configuration>/<api>/
-    claim                       current writer identity and generation
-    exploration.jsonl
-    executions.jsonl
-    comparisons.jsonl
-    replay/                     group reconstruction, RNG and upstream tensors
-    outputs/                    immutable observations and diagnostics
-    checkpoints/                committed positions, state snapshots and artifacts
-    item.json
-    DONE
-```
+Use `cases.jsonl`, one structured JSON object per committed case. Write
+one line for a success, including when both derivative orders pass.
+Do not persist a program in `pass/` or `all/` for each success. Store
+common metadata once. A compact identifier may refer to shared material
+only when the reference remains resolvable after recovery and cleanup.
 
-Verify the shared filesystem's lock, sync and rename behavior on the cluster before use. Publish each commit in order.
+- Identify the item, stable case ID, source and generation index, original
+  or mutant, reference ID, program, input and random-state references.
+  Link second-order material separately under the parent case.
+- Reference the primary, ordered transformation path, attempt, concrete
+  parameters and reconstruction data. Keep the observed representation
+  fingerprint and whether it survived at the target in each mode.
+- Preserve raw first- and second-order labels, gates, applicable mode
+  results, observation fingerprints, call counts, elapsed and CPU time,
+  exclusions, failure reasons and representative ID when applicable.
+  Keep the [Representation Oracle](oracle.md) decisions comparing outputs
+  and derivative matrices across representations separate from native labels.
+- Commit coverage and search costs once per primary, including zero-result
+  searches. Record generation failures and exclusions without inventing a
+  completed test. Link later filter and review outcomes by case ID without
+  duplicating or silently changing a committed case.
 
-1. Stage artifacts under unique temporary names on the destination filesystem. Flush and sync the files.
-2. Acquire the same exclusive item lock used for claims. Verify the writer generation. Reject stale writers before modifying shared records. Hold the lock through publication.
-3. Rename immutable artifacts into place and sync their directories. Append the event records and sync the affected logs.
-4. Atomically publish a commit manifest containing the generation, sequence, previous commit, checksums, snapshot references and committed byte offsets for all three logs. Sync its directory before acknowledging.
+Measure mean success-line size against a prototype goal of 256–512 bytes.
+Report input storage, shared records, indexes, temporary files, checkpoints,
+evidence, total bytes written and peak disk use separately. Preserve required
+evidence even if the goal is missed.
 
-On recovery verify the commit chain, ignore or truncate uncommitted tails under the lock and reject corruption inside the committed prefix. Missing `DONE` triggers reconciliation even when only finalization remains. Rebuild `item.json` and publish `DONE` with the final commit and summary checksums. Finalized `poisoned` and `integration_error` items remain incomplete for analysis. Machine-local environment copies, queue hints and heartbeat channels are disposable.
+### Filter before grouping
 
-### D6 — Environment
+The [native filter](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch-diff-filter.py#L189-L283)
+reads every file without the `diff-` prefix in four gradient directories and
+resets its summary files. Stage **all** applicable programs in a private
+temporary tree, including duplicates, under `grad-rev-fwd/`, `grad-nd/`
+and both counterparts under `grad/`. Keep unrelated files and metadata
+outside those directories. Restore the correct inputs and the
+[copying behavior](nabla_fuzz.md#fr-4--preserve-the-representation-through-input-copying)
+for every filter call. Associate each filename with its case and order.
+Keep the generated native program format, including its final input list.
+A program that redraws values needs the saved reconstruction data.
 
-FR-1 and FR-5 require two independently reproducible worker environments. Within each, run the **same unmodified Centaur revision** and the same Mirage code in process. Pin the exact PyTorch build including its CUDA suffix. Keep the two installations and import paths separate.
+Run the filter in isolation. Preserve `torch-filter.log`, the four
+`filter-*.csv` summaries and per-candidate decisions, including timeout
+and failure. The upstream script uses an in-process call. Record any added
+filter time limit as a study setting on both sides. Publish the summaries
+only for the corresponding completed filter batch. A retry uses a new
+working directory and the same committed cases.
+Keep raw labels even for filtered candidates. Remove redundant temporary
+programs only after their decisions and replay references are durable.
 
-| Release | Preparation and compatibility checks |
+### Representative evidence
+
+Group recurring symptoms using the [review policy](oracle.md#fr-4--review-and-attribution).
+Keep distinct signatures separate even for one API. Preserve counts, first
+and last occurrence, case IDs and every detecting check. Assign groups in
+stable case order, independent of worker completion order.
+
+- Keep a representative `.py` per signature under the upstream
+  [category names](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_adtest.py#L108-L157).
+  Use `grad/` for second order and `ro-value/` or `ro-jacobian/` for the
+  additional checks. Link multiple detections to shared evidence.
+- Store settings, program identity, input and random state, concrete
+  transformations, original and changed argument states at entry, relevant
+  attempt traces, values, derivatives and verdicts under `evidence/<case-id>/`.
+  Use binary tensors only when necessary. Include a replay entry point
+  through `NablaFuzzAdapter.replay` and verify it independently. A script
+  alone cannot recover a changed memory layout or a regenerated input.
+- Preserve a reproducible audit sample of successes, exclusions, filtered
+  results and grouped repeats. Select by stable IDs under a recorded
+  sampling rule established before the run. Keep full evidence for these
+  samples and confirmed findings, including a minimized reproduction for
+  each confirmed cause. Count replay and review costs separately.
+
+## FR-5 — Resume with two checkpoints
+
+Use `progress.json` and `progress.previous.json` for the newest and preceding
+valid checkpoints per active item. A **journal** is the temporary sequence
+of changes since the last checkpoint. Bound it by rotating at a recorded
+size or work interval, including during a long search.
+
+1. Before an irreversible step, identify the current source, case, path
+   or filter job in the journal. Preserve each validated group and its
+   [replay data](representation_mutation_engine.md#fr-4--reconstruction-and-recovery)
+   before backtracking. Keep active search evidence until the adapter has
+   processed the groups. Record incomplete traces explicitly.
+2. Save the item and plan identity, next work position, spent budgets,
+   pending groups, source and random states, search decisions, last valid
+   learning snapshot, coverage, counts, committed file lengths and pending
+   filter work. Restore learning only at a valid boundary. During a
+   primary, retain the preceding snapshot and ordered committed decisions.
+   Never feed an interrupted path back into learning.
+3. Write and flush data first. Publish a complete commit record with the
+   covered case IDs and file lengths. Write and verify a replacement
+   checkpoint before atomically rotating the files. Keep a valid generation
+   throughout rotation. Retain journal entries and referenced material
+   needed by either generation. Reclaim older data only after verifying
+   both recovery points. Stop safely if the next commit cannot fit.
+4. Recover the newest verified checkpoint, falling back to the preceding
+   one and durable journal commits. Ignore torn records and uncommitted
+   tails. A complete-looking line alone proves no commit. Verify identities,
+   required files and counts. Stop on ambiguity or loss of both recovery
+   points. Never silently restart from an empty state.
+5. Keep the last known evidence of an interrupted call. Do not count a
+   pass or infer an exact call total. Mark observed costs as lower bounds.
+   Resume remaining work only where the budget and state allow it.
+   Regenerate summaries from committed records, so repeated merges never
+   duplicate a row. At completion retire temporary recovery state after
+   verifying replay references, counts and the final item status.
+
+## Acceptance criteria
+
+| Requirement | Scenario and observable result |
 | --- | --- |
-| PyTorch 2.7.1 | Start from [Centaur's documented Python 3.12 environment](https://github.com/ncsu-swat/centaur/tree/2d72c5bc7b095d456c606210f4d2156e40a0799f) and [pinned dependencies](https://github.com/ncsu-swat/centaur/blob/2d72c5bc7b095d456c606210f4d2156e40a0799f/requirements.txt). Validate that the worker, Adapter and mutation code run with this stack. |
-| PyTorch 2.15.0 | Start from the [Mirage project environment](../pyproject.toml) and resolve Centaur's remaining runtime needs separately. Verify the unchanged Centaur code in this environment. |
+| FR-1 | On five names, default selects 1–5, start 3 selects 3–5, end 2 selects 1–2 and 4–4 selects one. List mode launches no tests. Reject 0, 6, reversed bounds, fractions, empty lists and changed snapshots. |
+| FR-1–2 | Split five APIs over two CPUs as 1–3 and 4–5. The second API has no inputs. The third retains index 3. A concurrent claim for 3–4 fails before testing. More CPUs than APIs launch no empty ranges. |
+| FR-2 | Compare a complete single-process run with the same work split over CPUs. Match case IDs, proposals, observations, counts and decisions when no resource limits intervene. Change the partition after interruption. Completed items remain counted once. |
+| FR-3 | Check three lines, 37 fields and elapsed time against the upstream writer. A mixed label pair contributes two counts and one case. Two simultaneous crashes retain the correct programs. A failure before program creation cannot inherit stale evidence. |
+| FR-4 | Two occurrences of one signature receive two filter decisions and one representative. A different signature on the same API gets its own evidence. Verify a sampled success, a changed layout and a second-order failure by replay. |
+| FR-5 | Interrupt after a validated group, after data flush, during rotation and during filtering. Recover committed work once. Test a damaged current checkpoint, missing replay data and both checkpoints corrupt. Compare the next search decision and aggregate counts with an uninterrupted run where recovery is possible. |
 
-The current project requires Python 3.14 or later and pins torch 2.15.0. A normal project install cannot provide the 2.7.1 worker. Prepare and validate a compatible worker installation separately before formal runs. Record Python, NumPy, PyTorch, CUDA runtime, driver, GPU, dependency lock or image digest, code revisions, numerical settings and deviations between stacks. Keep hardware and execution policy matched. Report remaining environment differences alongside any cross-release comparison.
-
-Run the [Milestone compatibility gate](milestone.md#d1--centaur-integration-fr-1-fr-2) on each stack. Exercise CPU and CUDA, both Oracle modes and direct replay. Ensure both builds read identical frozen values. A failed gate blocks formal claims for that build. Never substitute the other environment or compare outputs from different builds as an RO pair.
-
-## Dependencies on other specifications
-
-| Specification | Contract used by the campaign |
-| --- | --- |
-| [Milestone](milestone.md) | Adapter, Engine snapshots, journal callbacks, observations, RQ projections and counts |
-| [Architecture](architecture.md) | Component ownership and shared contracts |
-| [Path Explorer](path_explorer.md) | Ordered distinct paths, per-primary seeds and worker-local strategy learning |
-| [Transformation Registry](transformation_registry.md) | Multi-result search, per-attempt evidence and group replay |
-| [Coverage and Deduplication](coverage_and_deduplication.md) | Per-primary registration, novelty, coverage and cost accounting |
-
-## Validation
-
-### Pilot
-
-Use pilot findings to select resources, deadlines and placement. Freeze the sampling rule, acceptance criteria and hardware before measuring. Discard pilot learning and use separate pilot outputs. Only the frozen input artifacts, measurements and scheduling decisions carry over.
-
-**Sampling.** Profile all included APIs from the common corpus index during preparation. This requires no target API executions. For each API $a$, collect the number of originals $N_a$ and the sum $M_a$ of distinct potential primary tensors across those originals for **one** device. Count repeated references once per object and keep different views distinct. This is a scheduling estimate before device materialization. Preserve per-case counts, tensor list membership, sizes, dtype, rank, aliasing and potential gradient eligibility.
-
-1. Form four API groups. Give first priority to APIs with a tensor list in any input. For the rest use the maximum primary count per record, grouped as zero, one or at least two.
-2. Within each group sort by $N_a$ and API name. Split into lower and upper halves with the extra entry in the lower half. Take up to four APIs per half by increasing [D2](#d2--hash-ordering) rank of `[sampling_seed, "pilot-api", api]`, then API name. Fill shortfalls from the remaining APIs by the same rank up to 32 APIs or the available count.
-3. Take up to 20 originals per selected API under FR-3. Save the strata, sampled IDs and checksums. With 32 APIs, the main pilot has 512 items and at most 10,240 original case submissions before mutations. Every sampled original follows the full search and Oracle policies.
-
-**Stages.**
-
-| Stage | Work and decision |
-| --- | --- |
-| Functional check | On one GPU with one slot, exercise each build's compatibility gate, sequential equivalence, failure injection, restart and replay. |
-| Concurrency sweep | Use the first sampled API from each nonempty half, filling to eight by the same rank when possible. On one GPU run the same two-release matrix at $W=1,2,4,8$. Use the single-slot results as the control. |
-| One node | Run the 32-API sample at the selected $W$. Validate CPU and GPU headroom, timeouts, import and checkpoint costs and the placement model. |
-| Four nodes | Repeat the sampled matrix with the selected placement. Compare predicted and actual completion times. Force a wall-time stop and a cross-node resumption separately from timing. |
-| Formal campaign | Freeze settings, placement and inputs. Start fresh with all included APIs and every source record. |
-
-Skip a sweep point that exceeds available CPUs or memory. For each feasible point measure completed cases per second, latency, host proportional set size, allocator and whole-device peaks, longest progress gaps by phase, OOMs, timeouts and completion counts. Compare identities, proposals, keys, coverage and verdicts against the control in each release. Investigate divergence and reject settings that introduce failures, lose required memory headroom or change results through contention. Select one safe $W$ for both versions by highest combined throughput on the fixed workload, preferring fewer workers on a tie. If none passes, resolve the resource or integration issue and repeat the pilot.
-
-Use successful, verified observations to set separate heartbeat and phase limits. For example, a long VJP is a gradient gap and cannot justify a longer materialization deadline. Report censored gaps separately and resolve any false timeout before freezing the settings. Checkpoint time has its own budget.
-
-### Placement and wall time
-
-**B1 — Count-based placement.** For an included API use its full corpus counts and configured path budget $P$. Assign `centaur` weight $N_a$ and each Mirage configuration weight $N_a+2P M_a$. The factor two represents CPU and CUDA exploration. These weights describe relative work. They do not imply every path runs or produces exactly one mutation.
-
-**B2 — Pilot-based placement.** Fit one model for each release $v$ and executed configuration $c$. For the sampled part of API $a$ use its actual sampled counts $n_a,m_a$ and the corresponding measured item elapsed time $t_{v,c,a}$ including initialization, search, all Oracle work and checkpointing. Use nonnegative least squares.
-
-$$
-t_{v,c,a}\approx\gamma_{v,c}+\alpha_{v,c}n_a+\beta_{v,c}m_a,
-\qquad
-\widehat t_{v,c,a}=\gamma_{v,c}+\alpha_{v,c}N_a+\beta_{v,c}M_a.
-$$
-
-Set $\beta_{v,c}=0$ for Centaur. When all sampled APIs have 20 originals, the intercept and per-original cost cannot be separated from totals alone. Collect an additional timing at 10 completed originals for every item with more than 10, including all their mutations. Use the matching prefix counts as additional fit data, keeping both rows together in validation. Score the full sampled items only.
-
-Apply the second expression to **all** formal items, including APIs the pilot did not execute. For example, coefficients of 3 seconds per item, 0.1 seconds per original and 2 seconds per primary give $3+0.1(500)+2(1500)=3053$ seconds for 500 originals and 1,500 primaries. Record the coefficients, training data, residuals and APIs outside the sampled range. These are planning estimates. No offline projection has a time model.
-
-**Choosing between B1 and B2.** Hold out one sampled API at a time across all configurations and both builds. Predict the held-out sampled workload from the other APIs using $n_a,m_a$. Assemble all held-out predictions. For B1 use the same sampled counts. For each alternative simulate FR-2 placement on four nodes with the same GPU count and chosen $W$. On each node dispatch the next queued item to the first free slot, breaking simultaneous ties by GPU and slot index. Use the actual held-out durations to score both schedules. Compare makespan and the ratio of maximum to mean node completion time. Use the same tie rules in simulation and launch.
-
-Choose B2 only if all required fits are identifiable, held-out makespan improves and imbalance does not worsen. Refit on the full pilot and freeze the resulting weights. When samples are too small, counts have insufficient variation, measurements are missing or B2 fails validation, use B1 for **the whole manifest**. Do not mix seconds and uncalibrated counts in one placement. In either case retain pilot measurements and scheduling diagnostics.
-
-**Time planning.** Simulate the chosen queues for all $16A$ items. Add only launcher and shutdown overhead outside the measured item times. Use B2 seconds when validated. For B1 estimate planning seconds per weight unit separately for each build and configuration using total pilot time divided by total sampled B1 weight. Use this calibration only to estimate elapsed time. If data are missing or the denominator is zero, mark the estimate unavailable. Check the simulated makespan against the longest item and total predicted work divided by total slots. Compare estimates against the four-node run and disclose the uncertainty from unsampled APIs and long tails.
-
-Treat **48 hours** as a submission window. Schedule additional windows when needed. Keep the manifest, order, search budgets and corpus fixed. Resume unfinished items through FR-6 and FR-7. Never reduce the formal corpus to fit a time estimate. Report actual elapsed time, queue delays and incomplete work separately.
-
-### End-to-end example
-
-For `torch.matmul` create sixteen items. The two `mirage` items read the same case bytes and start independent strategies with seed 42. On 2.7.1 a path yields two new keys. Commit both groups and the updated strategy before the first mutation runs. Suppose the first group has matching forward outputs and the process dies during a VJP. The new worker records the interrupted VJP, compares the saved outputs, commits one forward pass and one backward skip, and proceeds to the second group. It neither learns the path again nor repeats the first target call. The 2.15.0 item continues independently and may discover different groups. For each release use only its own measured logs to form the [RQ1 prefixes and RQ2 projections](milestone.md#rq1-and-rq2--mutation-and-oracle-configurations).
-
-### Tests
-
-| Requirement | Acceptance criterion |
-| --- | --- |
-| FR-1–2, INV-2 | One API yields 16 distinct IDs, including two Centaur items and no offline rows. Reject a missing build, mismatched version, changed search policy, duplicate API, formal cap, wrong seed or invalid settings. Verify all seven search configurations against Milestone RQ3. |
-| FR-2, INV-7 | Repeated builds produce identical weights and queues. Test LPT ties, idle nodes, held-out predictions, unsampled APIs and fallback under rank deficiency. Schedule a workload over 48 hours without losing an item or original. |
-| FR-3, INV-3 | For empty, short and capped corpora preserve source order and IDs. Verify checksums against one full sequential concretization, including a generator consuming RNG on unselected rows. Test identical samples across workers and builds. Detect a changed artifact. |
-| FR-4, INV-2 | Exercise competing claims, a stale writer, a stop signal, device visibility, CPU limits and fresh process state when switching builds. |
-| FR-5, INV-1, INV-4 | On each release compare standalone and parallel Adapter results for identical inputs under different safe slot assignments. Check early CPU exit, both mutation devices, multi-key paths, alias replay, same-device gradients, identical upstream values within a pair, and reused references. |
-| FR-5–6, INV-5–6 | Inject OOM, asynchronous CUDA errors, a fatal signal, healthy heartbeats without progress and lost heartbeats. Retain only witnessed attempts. Never infer a CO result or a confirmed bug from a worker exit. |
-| FR-6, INV-5 | Stop during a path after one validated group, after a zero-variant primary, between two groups and during a VJP. Check surviving groups, single registration, posterior inclusion rules, forward preservation, skipped backward and no repeated target call. |
-| FR-6, INV-2, INV-5 | Fail `observe` after a committed path. Validate that all retained groups survive restart, no quarantined snapshot can be imported and no further search consumes it. |
-| FR-6–7, INV-5 | Test a stale checkpoint, torn tail, orphan artifact, conflicting ID, failed sync, lost notification, missing `DONE` and restart on another node. Verify checksum errors and reject imports across versions. A restart beyond the cap finalizes `poisoned` with missing work identified. |
-| FR-7, INV-3–6 | Reconstruct Milestone counts, per-API matched budgets and source attribution from records. Confirm version-local deduplication, no runtime fields for offline rows and N/A for zero denominators. |
-
-## Parameter values
-
-| Setting | Pilot | Formal |
-| --- | --- | --- |
-| PyTorch | 2.7.1 and 2.15.0 | Same two exact builds |
-| Mirage search seed | 42 | 42 |
-| Pilot sampling seed | 0 | Unused |
-| APIs and originals | Up to 32 APIs, up to 20 originals each | All included APIs and all originals |
-| Maximum length, path budget, parameter budget | 5, 256, 32 | Same |
-| CPU threads per worker | 1 | 1 |
-| GPU allocator limit per worker | Start at 16 GiB | Freeze the verified common limit |
-| Workers per GPU | Sweep 1, 2, 4, 8 | One validated value |
-| Heartbeat interval and timeout | Start at 5 s and 60 s | Verify liveness under load and freeze |
-| Progress timeout per phase | Start at 600 s | For each phase use the larger of 600 s and three times its longest verified pilot gap across builds |
-| Maximum unexpected restarts | 10 per item | 10 per item across submissions |
-| Placement | B1, evaluate B2 | Freeze one validated policy |
-| Submission window | Test graceful stop and restart | Up to 48 hours per submission, resume to completion |
-
-## Deferred
-
-Keep each API's learning order intact. Reconsider API sharding or cross-node work stealing only if measured imbalance warrants a separate design. Posterior sharing, inclusion of APIs that alter process-global state and automated bug triage remain outside this campaign.
+Before scaling out, pilot all paths above. Compare phase times for generation,
+search, native calls, comparison, filtering and persistence. Report CPU time,
+peak memory, disk costs, measured throughput and incomplete items by range.
+Reconcile results against every scheduled item, including APIs with no cases.

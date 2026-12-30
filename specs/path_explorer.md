@@ -15,7 +15,7 @@ Use the [shared Path and PathSpec](tensor_representation_state_model.md#fr-3--ta
 | `parameter_budget` | 32 | Positive integer per path, supplied by the engine to the Registry. Each attempted backward parameter branch consumes one unit. |
 | `paths_per_target` | `None` | Optional positive cap when a strategy delegates ordering to the Explorer. An explicit path proposal always yields one path. |
 
-The engine stops at the path limit or on exhaustion. If interrupted, record the reason. Never stop a comparison run early merely because it has retained a particular number of keys. The [milestone](milestone.md#fr-1--baseline-adapter) passes `max_length=5` explicitly. Both defaults use the same upper bound.
+The engine stops at the path limit or on exhaustion. If interrupted, record the reason. Never stop a comparison run early merely because it has retained a particular number of keys. The [NablaFuzz experiment](nabla_fuzz.md#search-configurations) passes `max_length=5` explicitly. Both defaults use the same upper bound.
 
 ```python
 from collections.abc import Sequence
@@ -395,4 +395,4 @@ assert summary.unique_representations == len(kept)
 
 **Research assumptions.** The suffix model treats eligible outcomes within a pooled group as conditionally exchangeable. Prefix interactions, finite sampling without replacement, configuration changes and censoring of crashes can violate this approximation. The prior reserves some mass for infeasible classes. Neither the posterior nor the numerical check establishes search superiority or causality of a particular operation.
 
-**Ablations.** Use the [seven RQ3 configurations](milestone.md#rq3--search-strategy-and-coverage-guidance) and report classes per primary against issued paths. Match corpus, order, worker assignment, vocabulary, budgets, parameter policy and seeds. Reset learned state between independent runs. In separate sensitivity analyses vary the prior mass on the empty outcome and the geometric decay, renormalizing each size law. Report yield, coverage, guidance effect, runtime, censored outcomes and early exhaustion across seeds. Keep these analyses separate from the primary comparison.
+**Ablations.** Use the [paired Random and Guided configurations](nabla_fuzz.md#search-configurations) and report classes per primary against issued paths. Match corpus, order, worker assignment, vocabulary, budgets, parameter policy and seeds. Reset learned state between independent runs. In separate sensitivity analyses vary the prior mass on the empty outcome and the geometric decay, renormalizing each size law. Report yield, coverage, guidance effect, runtime, censored outcomes and early exhaustion across seeds. Keep these analyses separate from the primary comparison.
