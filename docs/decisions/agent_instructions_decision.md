@@ -15,3 +15,17 @@ Integrate the supplied development, experiment, verification and Git policies in
 - A Python text check verified the supplied policy blocks, unique section headings and local Markdown links. The initial check expected 13 headings. Inspection confirmed six original and six new sections, and the corrected check passed.
 - Reviewed the workflow and testing changes against the attachment. The external research link was retained without checking remote access.
 - Unit, E2E and experiment runs do not exercise these documentation-only changes. No executable workflow changed.
+
+## Repository specification policy
+
+The owner removed the Notion synchronization requirement. This supersedes
+the earlier decision to maintain a second copy. The approved specifications
+in `specs/` guide implementation and review. Human approval, resolution of
+conflicts, and verification that the code matches the approved specifications
+still apply. This change grants no approval to existing drafts.
+
+Reviewed the specification, pre-implementation and merge instructions in
+`AGENTS.md` against this decision. All three retain the repository workflow.
+`git grep -i notion -- AGENTS.md` found no matches and `git diff --check`
+passed for both changed documents. No executable entry point changed.
+Unit tests, end-to-end tests and experiments were not run.

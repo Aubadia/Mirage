@@ -37,14 +37,14 @@ Start a descriptive [decision log](CONTRIBUTING.md#repository-checks) for each t
 
 Spec-Anchored is a form of Spec-Driven Development (SDD) that uses the approved specifications as the shared source of truth for engineers and agents. Before development, agree on requirements, design, and expected behavior. During development, the agent implements the approved specifications while engineers review, make decisions, and verify the work. After development, keep the specifications and code in sync through reviewed changes.
 
-Maintain one specification per component in both Notion and the repository. Use the component name as the Notion page title. A specification may cover multiple implementation files.
+Maintain one specification per component in the repository's `specs/` directory. A specification may cover multiple implementation files.
 
 The headings **Requirements** and **Design** are optional. When either heading appears, interpret that section according to the corresponding definition below. If either or both headings are absent, read the specification as written. Do not flag a missing heading as a gap or require the content to be split into separate sections.
 
 - **Requirements** define the component's purpose, observable behavior, and acceptance criteria. Give functional requirements stable IDs such as `FR-1`. Document public interfaces with type annotations and docstrings, including preconditions, return values, and expected exceptions where applicable. Include relevant constraints, invariants, and an end-to-end example.
 - **Design** describes the technical approach and execution flow. Link design decisions to the applicable requirement IDs. Include data structures, algorithms, internal interfaces, and dependencies where they clarify the implementation.
 - **Humans author and approve specifications.** Agents may review human-authored drafts and flag gaps or inconsistencies.
-- **Before each implementation task**, verify that every affected component has a specification in `specs/`, that it has passed human review, and that it matches the approved specification in Notion. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
+- **Before each implementation task**, verify that every affected component has a specification in `specs/` that has passed human review. Report any missing, unreviewed, or conflicting specifications and identify the affected behavior and files. Resolve these issues through human review before implementing the affected behavior.
 
 ## Development Workflow
 
@@ -54,7 +54,7 @@ The headings **Requirements** and **Design** are optional. When either heading a
 4. **Implement against the fixed baseline.** Follow the approved design and iterate on the implementation until all tests pass. Preserve behavior outside the approved scope. Use descriptive names, type annotations on public interfaces, and comments that explain invariants or research-specific decisions.
 5. **Refactor and rerun the tests.** Simplify syntax and remove redundant checks while preserving observable behavior and public interfaces. Rerun the suite after refactoring.
 6. **Review in a fresh agent session.** Have the reviewer use the approved specifications, tests, and implementation diff to check behavior, coverage, and design compliance. Address findings within the approved scope and rerun the affected checks.
-7. **Obtain final human review before merging.** Report the requirements covered, actual test results, skipped or unavailable checks, and unresolved findings. Route specification changes through human review and keep the approved Notion and repository versions synchronized with the code.
+7. **Obtain final human review before merging.** Report the requirements covered, actual test results, skipped or unavailable checks, and unresolved findings. Route specification changes through human review and keep the approved repository specifications synchronized with the code.
 
 ## Testing
 
