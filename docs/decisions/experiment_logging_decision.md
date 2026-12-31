@@ -55,3 +55,33 @@ timestamp. A list failed SQLite binding and a stale equal-second update
 overwrote completion as expected. This checks examples only. No live receiver,
 transport, dashboard or access policy was exercised. Cross-contract review
 and local checks covered 16 links including anchors and seven JSONL objects.
+
+## Admission, accounting and release review
+
+The follow-up requires recoverable admission, explicit CPU attribution and
+three release states. The clean task branch started at
+`e66cca7de04431406de10ee1c736dcffadd16b43`. The coordinator confirmed
+that `extra` holds the entire event. The previous simulation serialized only
+unmapped fields. Its checks of those fields remain historical evidence and
+do not establish full-event retention.
+
+- Reserve submission evidence independently of the run directory so failure
+  of its first write remains provable. Reject before dispatch if reservation
+  fails. Reuse the failure identity to prevent duplicate reconstruction.
+- Preserve [selection](../../specs/nabla_fuzz.md#selection-before-transfer)
+  and [CPU accounting](../../specs/nabla_fuzz.md#rq5--equal-cpu-hour-efficiency).
+  Freeze the cost boundary by work performed so delayed delivery cannot
+  hide research costs or change the reviewed decision.
+- Classify by exposure to restricted results. This lets unrelated pilots
+  publish normally while preventing renamed studies, full-event copies,
+  caches or release timing from bypassing the gate. Require complete history
+  because a current snapshot can hide an interruption.
+
+The revised index passed 19 local link and anchor checks and parsed all
+seven JSONL objects. A SQLite `:memory:` model round-tripped all four
+complete wire events through `extra`, including mapped columns. Reverse
+replay, distinct findings and null versus zero passed. The model reproduced
+stale equal-second replacement, missing key and route errors and list binding
+failure. The producer checks rejected null keys, null timestamps and GPU
+model strings. Admission, accounting, history and access examples remain
+review criteria. No runtime, service or experiment artifacts changed.

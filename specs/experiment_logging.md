@@ -19,8 +19,9 @@ Mirage refreshes about every 30 seconds. Neither interval guarantees delivery.
 | Finding | `record_id` | Shared fields and `oracle`, `path`, `signature` |
 
 `ingest.py` routes on `e["type"]` (`item`, `coverage`, `finding`), reads keys
-with `e[c]` and other columns with `e.get(c)`, and serializes extra fields as
-JSON in `extra`. Item `gpu` is an integer device index or null for CPU.
+with `e[c]` and other columns with `e.get(c)`, and stores the entire event
+as JSON in `extra`, including mapped fields.
+Item `gpu` is an integer device index or null for CPU.
 Finding `path` is text. Serialize the ordered list before binding it.
 
 `ts` is integer epoch seconds. Upserts accept incoming `ts >=` stored `ts`,
@@ -36,10 +37,20 @@ history. Neither changes the [component interfaces](architecture.md#shared-contr
 
 ### FR-1 — Identify the work
 
-Before validation, an independent supervisor must durably reserve a globally
-unique `run` under `/work/asciibase64/` by exclusive creation. Record failed
-initialization even without a plan or units. Freeze a manifest with the
-workload inventory, real
+Before acceptance, the trusted submitter must exclusively commit a globally
+unique `run`, request ID, sanitized plan reference, submission time, access
+scope and recovery location to a durable submission journal with independent
+capacity under `/work/asciibase64/`. Reserve space for a failure record.
+Apply FR-2 protections. If this fails, reject without dispatch. Resolve
+submission retries by request ID.
+
+After acceptance, create the run directory before dispatch. On failure,
+commit the observed error code, time, attempt and stable failure event ID
+in the submission journal. After storage recovery, reconcile accepted requests
+against local and monitor history. Restore the same zero-item failure once
+on each side. Without failure evidence report a gap.
+
+Freeze a manifest with the workload inventory, real
 baseline and configuration names, units, metric definitions, budgets and
 references to code revisions, environment, data, settings, seeds and replay
 material. Preserve native identifiers and [replay evidence](architecture.md#oracle-boundary-and-replay).
@@ -96,7 +107,7 @@ supervisor transitions. In Grafana query this index for a new run selector
 showing latest state, history, units and metrics even for runs without items.
 Apply FR-6 access controls throughout.
 
-Require this route from registration through reconciliation. During outages
+Require this route from acceptance through reconciliation. During outages
 queue and backfill all events. Delivery remains incomplete until readback and
 panel verification. Neither `extra` nor the current dropdown supplies this route.
 
@@ -184,6 +195,21 @@ counter mapping. The extra `source_ref` is an opaque audit reference.
    Account for logging costs under existing rules. Never repeat research,
    infer missing costs, reset limits or change verdicts to repair delivery.
 
+#### CPU accounting
+
+Before testing, freeze the [NablaFuzz accounting boundary](nabla_fuzz.md#rq5--equal-cpu-hour-efficiency)
+and shared cost allocation. Count user plus system CPU in integer nanoseconds
+once across all experiment processes and threads from startup through shutdown,
+including all logging, shared services, failed and partial work and recovery.
+Reconcile shares to measured totals. Renaming or deferring work cannot remove
+its cost. Charge shared Native work `B` once in actual totals and attribute
+`B + extra_i` per search. Incomplete experiment costs block selection.
+
+Measure separately only independent delivery outside the experiment, such as
+post-release backfill retries. Record every such interval once across the
+freeze boundary. Never revise budgets, the blind table or its digest for
+external delivery.
+
 ### FR-5 — Verify delivery
 
 Publish a local per-run reconciliation report by unit and event with counts,
@@ -197,6 +223,10 @@ Keep research outcome, local completeness and remote delivery independent.
 | Ingestion | Authorized readback matching expected key, timestamp and values. Check latest rows and every distinct coverage key and finding ID. Mark older replaced snapshots superseded, never infer their ingestion. |
 | Grafana visibility | Dated observation of the intended run, filters, time range and expected panel result, including aggregation. Dropdown presence alone proves no metric. |
 
+Match every committed event ID, source order and payload to authorized
+history readback and the Grafana history view. Supersession applies only
+to legacy snapshots. Missing transitions leave delivery incomplete.
+
 Claim verified Grafana delivery only for reconciled projections with ingestion
 and applicable display evidence. Report unsupported views, missing evidence
 and undelivered data explicitly. Never claim full coverage while gaps remain.
@@ -206,7 +236,17 @@ constraints, counter semantics and additional panels require verification.
 ### FR-6 — Protect blind selection
 
 Follow [selection before transfer](nabla_fuzz.md#selection-before-transfer).
-Until a verified freeze, give the selector only the deterministic post-recovery
+Record exposure by data lineage before publication and recheck on retry.
+
+1. **Not applicable.** Independently verified unrelated runs follow normal
+   local retention and Grafana delivery without waiting for a decision.
+2. **Applicable without valid freeze.** Protect all related runs capable of
+   revealing selection data regardless of name. Treat uncertain scope as
+   restricted. Enforce the isolation below until the decision is verified.
+3. **Valid freeze.** Only after checking the evidence below, authorize and
+   audit release for the bound experiment and backfill under FR-4 and FR-5.
+
+While restricted, give the selector only the deterministic post-recovery
 C1–C5 table in fixed order. Allow configuration ID, endpoint C++ and Python
 line counts and denominators, both pooled yields and their common eligible
 primary denominator, additional CPU nanoseconds and predefined availability
@@ -216,16 +256,19 @@ ordering, annotations, links or metadata.
 
 Separate operator and selector identities and storage permissions. Deny
 selectors access to raw logs, dashboards, data sources, exports, alerts,
-caches and sync reports, including file sizes, timestamps, retry counts and
-backlog patterns. Show true run status only to independent authorized operators.
+full `extra` copies, caches and sync reports, including file sizes, timestamps,
+retry counts and backlog patterns. Partition caches by authorization and
+prevent outcome-dependent publication times visible to the selector.
+Show true run status only to independent authorized operators.
 Hold restricted results in a private durable queue until release. If isolation
 cannot be proved, withhold affected exports and report the gap privately.
 
 Retain the exact reviewed table and its digest. Verify a separate immutable
 decision binding that digest, experiment version, decision maker, timestamp,
 rationale and one `C*` with all parameters before release or other baseline
-evaluation or access to its results. Missing, unavailable or inconsistent selection keeps the gate
-closed. Audit authorization, then backfill restricted history in source order,
+evaluation or access to its results. Missing, unavailable or inconsistent
+selection keeps the gate closed. After authorization backfill restricted
+history in source order,
 verify delivery under FR-5 and publish full reports separately. Never retune.
 
 ## Acceptance examples
@@ -241,3 +284,7 @@ verify delivery under FR-5 and publish full reports separately. Never retune.
 | FR-3–4 | Two paths yield three new keys in two classes. Expect `n_new=3`, then no increase on duplicate keys. Distinguish zero discoveries from unavailable counts. Work intervals [0,3], [2,4], [9,10] give five seconds. |
 | FR-3–4 | Disconnect halfway through a finding. After restart ingest its complete retry twice and a second occurrence with the same signature. Expect two IDs and two rows. Reject a list bound directly to `path`. |
 | FR-6 | Swap C1 and C5 mismatches with allowed fields fixed. Require byte-identical selector output and no observable alert or queue delta. Reject a mismatched decision digest. After valid freeze verify both original distributions in backfilled reports. |
+| FR-1–3 | Reject an unwritable submission journal without dispatch. After acceptance inject `ENOSPC` on directory creation. Verify the independent failure record. Reconcile twice after recovery and find one identical failed run locally and in Grafana with zero items. Silence alone yields a gap. |
+| FR-4, FR-6 | For `B=10` and `extra(C*)=2` CPU seconds, independent delivery attempts on both sides of freeze total one second. Report it once separately, retain `T=12` and the identical blind digest. Remove in-run logging costs and require selection unavailable. |
+| FR-5 | A correct latest `done` and curve with an absent intermediate `interrupted` event fail delivery verification. Restore that event once and verify the full ordered history. |
+| FR-6 | Deliver an unrelated pilot to both destinations. Rename a related study as a pilot and deny selector access, including cached `extra` and timing clues. Verify authorized backfill only after a matching freeze. |
