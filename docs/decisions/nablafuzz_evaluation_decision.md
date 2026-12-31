@@ -29,9 +29,8 @@ retain work intervals, downtime and mandatory recovery.
   separate common search timeout before testing because budgets differ.
   Parallel Execution FR-1 binds dependent items to the verified native
   prefix so a timeout cannot trigger replacement draws.
-- Rank pooled verified, decidable keys first to measure additional usable
-  representation space. Then prefer more decidable cases, lower incremental
-  CPU nanoseconds and finally the lowest ID for determinism. Pooling favors
+- **Superseded by the owner decision below.** The proposed automatic
+  ranking by keys, cases, CPU time and ID no longer applies. Pooling favors
   prolific APIs. Keep per-seed and common-support breakdowns visible.
   Known partial work earns only observed credit. Unknown records or costs
   prevent selection to avoid rewarding missing measurements.
@@ -75,3 +74,22 @@ Verified 111 local links, checked related terms across specs and compared
 ranking, costs and existing acceptance cases byte for byte with 2b34477a.
 Whitespace and staged repository checks passed. Native classification
 was inspected read-only. No experiments or runtime tests ran.
+
+## Owner decision after d0f49f72
+
+Publish the five-way exploration before a human chooses. The owner
+replaced automatic ranking so a modest coverage loss can justify a
+substantial cost saving. Keep metrics and missing-data rules fixed.
+An all-skipped configuration has zero yield and undefined verdict rates.
+This imposes no individual eligibility cutoff.
+
+Record the decision separately to preserve the original plan and show
+which evidence informed the choice. Freeze one configuration before
+evaluating or viewing results from any other baseline to prevent later
+results influencing selection. Only then produce the transfer table.
+
+Compared the settings, missing-data rules, attribution and cost reporting
+with d0f49f72. All were unchanged. Checked 111 local links and searched
+the specs for obsolete ranking instructions. Whitespace and staged
+repository checks passed. This update is documentation only. No baseline
+or experiment ran. Independent review is pending.

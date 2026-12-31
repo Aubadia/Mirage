@@ -286,19 +286,19 @@ apply independently of the number of cases produced.
 
 ### Selection before transfer
 
-Publish all five results. Use the following fixed ranking on full records
-after mandatory recovery. Pool counts across all scheduled APIs and seeds,
-without averaging per-API rates. Use the same frozen eligible primary
-list as denominator for both yields. Rank by exact totals in this order.
+Fix the following measures and data handling before testing. After
+mandatory recovery, publish C1–C5 side by side before any choice. Include
+findings, their intersections and union, actual costs and both yields.
+Pool counts across all scheduled APIs and seeds without averaging per-API
+rates. Use the same frozen eligible primary list for both yield denominators.
 
-1. Maximize distinct changed primary keys verified at target entry under
-   FR-4 with at least one eligible RO pass or mismatch. Count once per
-   source ID, device, primary and observed key across paths and modes.
-2. Maximize mutant cases with at least one such verdict, once per case ID
-   even if multiple checks qualify.
-3. Minimize total additional CPU time in recorded integer nanoseconds
-   through search, execution, comparison, filtering, logging and recovery,
-   including partial work. Break exact ties by lowest configuration number.
+- Count distinct changed primary keys verified at target entry under
+  FR-4 with at least one eligible RO pass or mismatch. Count once per
+  source ID, device, primary and observed key across paths and modes.
+- Count mutant cases with at least one such verdict once per case ID
+  even if multiple checks qualify.
+- Report additional CPU time in integer nanoseconds through search,
+  execution, comparison, filtering, logging and recovery, including partial work.
 
 Credit only observed successes for interrupted items. Keep unvisited
 primaries in the denominator. Show missing items and gaps separately,
@@ -307,8 +307,16 @@ eligible verdict anywhere, an unknown common corpus, missing item records
 or incomplete cost measurements, report selection unavailable and defer
 transfer. A documented timeout with known costs is a record.
 
-Exclude defect counts from selection. Publish the ranking inputs and
-freeze the winner for every other baseline without further tuning.
+A human weighs coverage, decidable cases and actual cost, excluding
+defect counts. There is no default, fixed ranking, per-configuration
+threshold or tie-break. Record the decision separately from the unchanged
+experiment plan. Include the decision maker, timestamp, experiment version,
+results reviewed, rationale and exactly one configuration ID with all
+parameters. Freeze this record before starting any other baseline evaluation
+or viewing its results. Until then, defer transfer and its table. After
+freezing, use that choice unchanged across baselines without retuning or
+replacement.
+
 Use these same runs and seeds for evaluation. Label NablaFuzz estimates
 as subject to selection bias. There is no independent validation run.
 
@@ -316,9 +324,10 @@ as subject to selection bias. There is no independent validation run.
 
 Keep every API and seed in the main table. A configuration with eligible
 primaries but only skipped checks contributes zero yield and no passes.
+Its rates over eligible verdicts are undefined.
 Include an API and seed in the descriptive common subset only when each
 of C1–C5 has at least one RO `pass` or `mismatch` for that same pair.
-This subset leaves the main table and selection denominators unchanged.
+This subset leaves the main table and yield denominators unchanged.
 Report per-seed outcomes, paired
 differences, medians and ranges over available seeds with sample counts.
 Report attempts, sources, targets reached, eligible primaries, constructed
@@ -400,9 +409,10 @@ modes and five passes. Replay without regeneration or search.
 | FR-5–6 | After the last call N, recover a mismatch at N with and without a provisional report before recovery. Seal after inventory and commit. Expect the same one mismatch and one comparison in both runs. Preserve the provisional snapshot showing unavailable. In a separate run, let N+1 enter before recovery and verify N stays sealed and excludes that mismatch. |
 | FR-6 | For each API verify seeds 42–44, three native streams and 15 searches with the exact table and length five. With 1,000 attempts and 137 eligible sources, all five searches receive the same 137 IDs, order, inputs, states and compatible evidence. Verify independent learning across configurations and stable decisions across uninterrupted CPU partitions. |
 | FR-6 | Stop generation at attempt 73 on timeout. Keep the committed prefix without replenishment. Report no-input APIs, failed attempts and unvisited primaries. Reject incompatible observations without repeating original calls. |
-| FR-6 | Two cases reaching one changed key for the same primary with five passes each yield one key and two cases. Verify more keys win first, then more cases, then lower CPU cost, then lower ID regardless of findings. Missing costs or zero verdicts throughout prevent transfer. Verify reuse of the selected row without another run or tuning on later baselines. |
+| FR-6 | Two cases reaching one changed key for the same primary with five passes each yield one key and two cases. Publish all five rows and finding overlaps with no default choice, even on ties. Missing costs or zero verdicts throughout prevent transfer. |
+| FR-6 | With equal case counts, C1 covers 99 keys for 10 CPU seconds and C2 covers 100 for 20. Allow a human to choose C1 for the savings after reviewing all five rows. Verify the separate decision record and unchanged plan. Block other baseline evaluation, result access and transfer before freezing. After freezing C1, reuse its row without rerunning and reject switching to C2 or retuning. |
 | FR-6 | With O={a}, M={a,b}, R={b,c}, credit b to mutation and c to RO. Retain a cause d found only by another configuration in the union. Confirming b again on another baseline preserves both records and one cause. |
 | FR-6 | With 10 native CPU seconds and five searches costing 2 seconds each, report 20 actual seconds and 12 attributed per configuration. A verdict committed after 2 search calls following 10 native calls first qualifies at attributed call 12. |
 | FR-2, FR-5–6 | On both sides return floating tensors `[NaN]` on calls 1 and 2. Expect native `NAN` on call 2. With `[1.0]` then `[NaN]` on each side expect `RANDOM` instead. In both fixtures retain both labels, skip direct RO-Value with no denominator entry and stop at two calls per side. Preserve any independently supported decisions. |
-| FR-6 | For API A at seed 42, C1–C4 each pass once and C5 has one eligible primary with only skips. Keep C5 at zero yield and zero passes in the main table and retain its primary for selection. Exclude A/42 from the common subset. At seed 43 with the same four passes and a C5 mismatch, include A/43 only. |
+| FR-6 | For API A at seed 42, C1–C4 each pass once and C5 has one eligible primary with only skips. Keep C5 at zero yield and zero passes in the main table and retain its primary in both yield denominators. Its mismatch rate among verdicts is undefined. Exclude A/42 from the common subset. At seed 43 with the same four passes and a C5 mismatch, include A/43 only. |
 | FR-6 | With selected NablaFuzz causes {a,b,c}, unselected-only d and another baseline's selected {b,e}, report {a,b,c,e} for transfer and {a,b,c,d} for NablaFuzz exploration. Keep both sources for b and no selected credit for d. |
