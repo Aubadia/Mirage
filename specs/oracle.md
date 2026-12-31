@@ -58,7 +58,7 @@ class ComparisonRequest:
     mode: Mode
     reference: DeviceExecutionResult | None
     mutated: DeviceExecutionResult | None
-    reference_kind: Literal["contiguous", "original"] | None
+    reference_kind: Literal["contiguous", "original", "variant"] | None
     skip_reason: str | None
 
 
@@ -77,8 +77,8 @@ class RepresentationOracle:
         """Compare supplied snapshots without invoking the target or AD.
 
         Require matching modes and a supported kind. Raise ValueError for
-        malformed requests, including a direct-mode Jacobian. Missing or
-        inapplicable evidence returns skipped with a reason.
+        malformed requests, including a direct-mode Jacobian. Ineligible pairs
+        return skipped with a reason. Apply FR-3 to partial Jacobians.
         """
         ...
 ```
@@ -91,10 +91,13 @@ share storage. Never differentiate through construction. Record an actual
 
 ## FR-2 — Pair selection and execution
 
-1. Prefer an observed contiguous reference (adjacent elements in logical
-   order). Otherwise use a qualified original with a different
-   [key](coverage_and_deduplication.md#fr-2--representation-deduplication).
-   Record the choice.
+1. Choose among eligible observations of the original and other variants
+   of the same source with a different [key](coverage_and_deduplication.md#fr-2--representation-deduplication)
+   from the mutant. Prefer contiguous references (adjacent elements in
+   logical order), then the original within each priority level. Break
+   remaining ties by a fixed, reproducible candidate order independent of
+   completion order. Record the selected execution ID and reference kind
+   (`contiguous`, otherwise `original` or `variant`). Skip if none qualify.
 2. Require the same program, exact framework build, device, mode, derivative
    order, non-tensor arguments, logical values, shapes, element types,
    required sharing, gradient policy, random choices and settings. Check the
@@ -102,14 +105,16 @@ share storage. Never differentiate through construction. Record an actual
    derivative computation. Require a verified representation change at the
    target. Skip representation-dependent semantics, invalid domains,
    uncontrolled randomness, lost representations and incomplete executions.
+   Missing Jacobian blocks alone do not invalidate a completed execution.
 3. Keep five independent decisions. **RO-Value** compares outputs within
    direct, reverse and forward modes. **RO-Jacobian** compares first
    derivatives within reverse and forward modes. Wait for pending results.
    On terminal failure retain exceptions and crashes, skipping only checks
    without evidence.
 4. Align blocks by slot pair and logical index. Reverse mode may list
-   outputs first and forward mode inputs first. Skip ambiguous coordinates,
-   incompatible complex components, missing blocks and empty derivative sets.
+   outputs first and forward mode inputs first. Record required blocks
+   that are missing, ambiguous or have incompatible complex components
+   as unavailable. Never fill missing blocks with zeros.
    Distinguish unused inputs from zero derivatives only when the producer
    preserves that distinction.
 
@@ -118,6 +123,21 @@ reference. Keep native classifications separate and charge reproduction
 and numerical investigation independently.
 
 ## FR-3 — Numerical decisions
+
+Check [pair eligibility](#fr-2--pair-selection-and-execution) first.
+An ineligible pair is `skipped` even if some observations differ. For each
+mutant and check within a mode, count each `pass` or `mismatch` once in the
+comparison denominator. Exclude `skipped` decisions.
+
+- For ten eligible NablaFuzz direct observations per side, compare all ten
+  in call order by matching index, with equal inputs and controlled draws at each
+  index. RO-Value returns one `mismatch` if any pair differs under the rules
+  below, otherwise one `pass`.
+- For an eligible RO-Jacobian pair, compare all available aligned blocks.
+  Any mismatch gives `mismatch` even when other required blocks are
+  unavailable. Retain all unavailable block records regardless of verdict.
+  Otherwise return `skipped` for an empty derivative set or any unavailable
+  required block, and `pass` only for complete agreement.
 
 Check input equality exactly. For outputs and derivatives, flag mismatched
 structure, leaf type, shape or element type. Ignore output strides and offsets.
@@ -170,7 +190,7 @@ flag one symptom with two detection sources.
 
 | Requirement | Check |
 | --- | --- |
-| FR-1–2 | Missing observations, mixed builds and lost input sharing give reasoned skips. A reverse result survives an unsupported forward mode. A value mismatch survives matching Jacobians. |
+| FR-1–2 | Missing executions, mixed builds and lost input sharing give reasoned skips. A reverse result survives an unsupported forward mode. A value mismatch survives matching Jacobians. |
 | FR-2 | For outputs `(x+2y, 3x+4y)`, map reverse blocks `[1,2,3,4]` and forward blocks `[1,3,2,4]` to the same coordinates. Detect a changed block within its mode. |
 | FR-3 | Test the tolerance boundary, finite versus infinity, opposite infinities, moved NaNs, matching NaNs with another differing element, changed structure and equal values at different strides. |
 | FR-4 | Repeated occurrences of one verified issue count once. Two independent failures of one API remain separate. Filtered and unresolved cases stay visible. |

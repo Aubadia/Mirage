@@ -170,7 +170,7 @@ Keep shared declarations and pure representation functions in a module that impo
 ## Oracle boundary and replay
 
 1. [NablaFuzz](nabla_fuzz.md#fr-2--generation-and-native-execution) maps source generation and input materialization to `build` and the target call to `probe`. The Adapter verifies each eligible group at that call [after copying](nabla_fuzz.md#fr-4--preserve-the-representation-through-input-copying).
-2. Match device, program, logical inputs, aliases, random state and settings. Prefer a compatible contiguous reference. Record any fallback to a qualified original with a different key. Skip unverified pairs.
+2. Match device, program, logical inputs, aliases, random state and settings. Select and record the reference under [Oracle FR-2](oracle.md#fr-2--pair-selection-and-execution). Skip unverified pairs.
 3. Preserve native gradient settings. Rebuild independent variables on gradient-free storage, retaining views and aliases. Repeated objects share one variable. The [Oracle](oracle.md#fr-2--pair-selection-and-execution) compares captured outputs and first derivatives separately within each mode without extra gradient runs. Registry validation requires exact logical equality.
 4. Save the program, corpus ID, inputs, slots, path, attempt, parameters, source or reconstruction data, group descriptors, states, settings, seeds, framework and device versions, dtype, [observations or replay data](parallel_execution.md#fr-4--retain-compact-results-and-reproducible-exceptions) and verdicts. Replay directly without an LLM, strategy sampling or parameter search. Recheck values, states and aliases outside search counts.
 

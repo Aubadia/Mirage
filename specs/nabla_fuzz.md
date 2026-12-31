@@ -217,9 +217,9 @@ separate, even when review explains a discrepancy. **RO-Value** checks
 outputs and **RO-Jacobian** checks first derivatives. Both reuse native
 observations without extra calls, differentiation or second-order RO.
 
-- Pair a mutant with an eligible observation at the same input and mode.
-  Use the source's observation when qualified. Record the reference ID
-  and fallback. Count each native result once across shared references.
+- Follow [reference selection](oracle.md#fr-2--pair-selection-and-execution)
+  and record the actual reference ID and fallback. Count each native
+  result once across shared references.
 - Include lost representations in operating costs. Attribute a finding
   to mutation only if every contributing call preserved the change.
 - Apply [numerical rules](oracle.md#fr-3--numerical-decisions) and
@@ -365,4 +365,7 @@ modes and five passes. Replay without regeneration or search.
 | FR-2, FR-5 | Mismatched or one-sided second-order inputs retain native findings without mutation credit. |
 | FR-4 | Layout loss only during a neighbor's numerical call preserves its filter label but invalidates stability evidence. |
 | FR-5 | Apply the [comparator fixture](oracle.md#example-and-acceptance-criteria) after native checks. Preserve live numerical detections. |
+| FR-5–6 | With aligned inputs and controlled draws, introduce an out-of-tolerance difference only on direct repeat 10, then on repeats 1 and 10 in a separate fixture. Expect one mismatch and one eligible comparison in each case. |
+| FR-5–6 | In each AD mode, combine one out-of-tolerance block with a missing required block. Reverse block order and expect the same single mismatch, denominator one and retained gap. With only matching blocks and a gap, all blocks missing, or a mixed-build pair despite a differing block, expect skipped and no denominator entry. Complete agreement passes once. |
+| FR-5 | With eligible noncontiguous source S and contiguous variants C1 and C2 in fixed order, verify reference ID C1 even if C2 finishes first. Without a contiguous candidate, expect S over noncontiguous variant V, then V if S is ineligible. A contiguous S wins over C1. |
 | FR-6 | Select five of 100 sources for depth. Verify both budgets, stable order, seeds, calls and initial learning state across uninterrupted CPU partitions. Report no-input APIs and timeouts separately. |
