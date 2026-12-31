@@ -1,0 +1,56 @@
+# Evaluate numerical correctness on shared NablaFuzz sources
+
+## Owner decisions
+
+- Use seeds 42–44 for every baseline. For every NablaFuzz API and seed,
+  generate and execute one native stream (default 1,000 attempts), retain
+  failures and timeouts and share all eligible frozen sources across the
+  five specified budgets at length five. Keep learning independent.
+- Reuse tuning results for evaluation, report all configurations and
+  selection bias, then transfer one choice without retuning. Separate
+  native, mutant and RO contributions, provenance and costs. Keep the
+  union of confirmed causes distinct from the selected result.
+- This replaces the independent runs, five repetitions, controlled and
+  depth samples and strategy study in [FR-6](../../specs/nabla_fuzz.md#fr-6--reproducible-comparisons)
+  at 8910fa6f. Only review drafts and this log change.
+
+## Inherited constraints
+
+Keep the [native build and fidelity check](native_baseline_comparison_decision.md),
+FR-2 generation, derivative gates and filter, FR-4 entry checks and Guided
+settings. [Oracle FR-2–4](../../specs/oracle.md) retain reference priority,
+candidate waiting, numerical decisions, first durable commits, independent
+limits and sealing. [Parallel Execution FR-2 and FR-5](../../specs/parallel_execution.md)
+retain work intervals, downtime and mandatory recovery.
+
+## Proposed design choices for review
+
+- Keep the prior 800 seconds for native generation and execution. Freeze a
+  separate common search timeout before testing because budgets differ.
+  Parallel Execution FR-1 binds dependent items to the verified native
+  prefix so a timeout cannot trigger replacement draws.
+- Rank pooled verified, decidable keys first to measure additional usable
+  representation space. Then prefer more decidable cases, lower incremental
+  CPU nanoseconds and finally the lowest ID for determinism. Pooling favors
+  prolific APIs. Keep per-seed and common-support breakdowns visible.
+  Known partial work earns only observed credit. Unknown records or costs
+  prevent selection to avoid rewarding missing measurements.
+- Prefix local counters with full native work for attributed reports so
+  each configuration bears the same preparation cost. Keep physical totals
+  and first commit evidence intact. Use confirmed cause sets to expose
+  overlap and marginal gains without relying on detection order.
+
+## Verification
+
+- Started clean on ilsao/nf-evaluation-3297 at the feat/NablaFuzz tip
+  8910fa6f3ac79577b47424f085589b6c3bd58a69. Reviewed the staged scope
+  against the owner decisions. No implementation or artifacts changed.
+- Checked 111 local links across the nine specs and this log, the exact
+  C1–C5 matrix and unchanged FR-3–5 and FR-5–6 fixtures and scheduler
+  recovery text against the base. Searched specs for obsolete sampling,
+  seeds, runtime comparisons and removed anchors. No conflicts remained.
+- Traced the proposed mirage nabla-fuzz defaults, plan validation, native
+  dependencies and partition recovery in Parallel Execution FR-1–2.
+  Git whitespace and python3 -B scripts/repository_checks.py staged passed.
+  Documentation only. No runtime tests, baseline runs or external updates.
+  Independent review and approval of the proposed choices remain pending.

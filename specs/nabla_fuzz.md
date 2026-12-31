@@ -34,7 +34,7 @@ environment. Within each pair, keep the baseline revision, framework build,
 Python, libraries, hardware and numerical settings identical.
 
 For NablaFuzz, use **PyTorch 1.11.0 CPU** with [upstream dependencies](../baseline/NablaFuzz/requirements.txt)
-in both runs. The [batch driver](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_test.py#L83-L144)
+for originals and mutants. The [batch driver](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_test.py#L83-L144)
 starts one process per API without forwarding the device option.
 
 Before formal runs, verify that the adapter with Mirage disabled matches
@@ -174,10 +174,10 @@ offsets or split shared storage.
 1. Capture arguments to the generated function and target after native
    preparation, including method receivers and module calls. Exclude
    ambiguous slots and groups that cannot be replaced together.
-2. Search once per source, device and primary. Override
-   `helper_torch.CopyInputs` only for the current mutant in its isolated
-   process. Keep native copying for other inputs. Restore bindings in
-   `finally` on every exit.
+2. Within each configuration, search once per source, device and primary.
+   Override `helper_torch.CopyInputs` only for the current mutant in its
+   isolated process. Keep native copying for other inputs. Restore bindings
+   in `finally` on every exit.
 3. **After copying and type conversion, before enabling gradients**, apply
    the [recipe](representation_mutation_engine.md#fr-4--reconstruction-and-recovery)
    on fresh storage without gradient history. Preserve current values,
@@ -229,128 +229,142 @@ observations without extra calls, differentiation or second-order RO.
 
 ## FR-6 — Reproducible comparisons
 
-Before observing results, freeze the [execution plan](parallel_execution.md#fr-1--select-a-range-from-a-fixed-list),
-source order, sampling and search rules, review criteria, audit sample and
-comparison budgets. Pair by API and seed over **five independent repetitions
-(seeds 42, 43, 44, 45 and 46)**. Isolate generation, execution and search
-randomness so mutants cannot affect later sources. Record IDs and pairing gaps.
+Use **seeds 42, 43 and 44 for every baseline**. Before observing results,
+freeze the [execution plan](parallel_execution.md#fr-1--select-a-range-from-a-fixed-list),
+source and primary ordering rules, search settings, safety and reporting
+limits, review criteria and audit sample. Isolate generation, execution
+and search randomness. Pair within each baseline by API, seed and source.
 
-### End-to-end comparison
+### Shared native stream
 
-Run both configurations independently on **every API** with identical
-NablaFuzz generation, native checks, second-order draw rules and logging.
+For **every** listed NablaFuzz API and seed, generate and execute originals
+once under FR-2. Default to **1,000 generation attempts**, including failed
+and repeated draws. Keep the 800-second native safety timeout including
+initialization and generation. Predeclare a common search safety timeout
+per configuration item. Record actual attempts, failures, duplicates,
+unfinished work and reasons. Never rerun to fill a quota of valid sources.
 
-- **w/o Mirage** — Run NablaFuzz on the original sources.
-- **w/ Mirage** — Also run NablaFuzz on [Guided](#search-configurations)
-  mutants and apply both RO checks. Finish each source's eligible primaries
-  in order using the shallow budget.
+Report size, finiteness, element type, differentiability and mode support.
+Separate large and unstable cases. Freeze the ordered FR-2 material and
+committed observations, including
+actual arguments, aliases, initial states, calls, labels and filter
+decisions. This is the **w/o Mirage** result. For **w/ Mirage**, read
+the same committed corpus in each configuration without regenerating or
+executing originals again. Restore fresh inputs for each mutant. Reuse
+only compatible observations under [Oracle FR-2](oracle.md#fr-2--pair-selection-and-execution).
+Keep candidate lists local to that search. Record gaps without substituting
+observations from another configuration.
 
-Both sides allow up to **1,000 attempts and 800 seconds per API and seed**,
-including initialization and generation. Report unfinished work.
-Time post-run filtering separately and include it in total cost.
-Use a **pilot** (small trial) to measure source reach. If the limit
-prevents useful comparison, preregister a separate equal-time study
-and report it independently.
-
-### Controlled comparison on identical sources
-
-- **Select** up to the first **100 distinct sources** per API and seed
-  from the same 1,000-attempt stream, regardless of verdict. Identify
-  duplicates by program, arguments and initial state, ignoring draw indices.
-  Report failures, duplicates, shortfalls, size, finiteness, element type,
-  differentiability and mode support. Separate large and unstable cases.
-- **Freeze** the first eligible second-order program, inputs and random
-  state. Reuse them across all qualifying sides, strategies and budgets.
-  Apply the native gate independently. Retain unmatched results without
-  attributing them to representation.
-- **Run** originals first. Cycle through sources in order, finishing one
-  eligible primary's search and feedback per visit until exhausted. Match
-  pilot safety limits per API, seed and configuration. Record incomplete searches.
-
-Derive all five rows from **one run per strategy and budget**. They measure
-findings and cannot establish independent runtimes.
-
-| Included checks | What they measure |
-| --- | --- |
-| Native on originals | Baseline findings |
-| Native on originals and mutants | Gain from mutation alone |
-| Both native sets plus RO-Value | Gain from comparing outputs |
-| Both native sets plus RO-Jacobian | Gain from comparing derivatives |
-| Both native sets plus both RO checks | Shared, exclusive and missed findings |
+Apply the native second-order gate independently to each case. Reuse the
+frozen second-order program, inputs and random state where available.
+If only a mutant qualifies, retain its native draw and result separately.
+Keep unmatched evidence without mutation credit.
 
 ### Search configurations
 
-A **path** orders transformations. Each **branch choice** tries one
-backward construction step. Set `max_length=5` explicitly. The
-[engine budgets](representation_mutation_engine.md#fr-3--search-and-retention)
-bound work. One path can yield multiple cases.
+Tune only on NablaFuzz. Schedule **three native items and fifteen Mirage
+search items per API**. Each search processes every eligible source in
+draw order regardless of native verdict, finishing eligible primaries
+and feedback in fixed order. Use no source subsampling or distinct-source
+cap. Start each item with fresh learning and the same initial search
+state for a given API and seed. Match vocabulary, parameter policy and
+resources. Record exclusions and interrupted searches.
 
-| Study | Sources | Paths per primary | Branch choices per path |
-| --- | --- | ---: | ---: |
-| Shallow | All admitted sources | 16 | 8 |
-| Deep | Preselected 5% of controlled sources | 256 | 32 |
+Use [Guided](path_explorer.md) with `strategy=bandit`, `guided=true`,
+`suffix_depth=adaptive`, `coverage_guidance=true` and `max_length=5`.
+A path orders transformations. A branch choice tries one backward step.
+The [engine limits](representation_mutation_engine.md#fr-3--search-and-retention)
+apply independently of the number of cases produced.
 
-Sample without replacement per API and seed using a separate recorded
-seed. Round 5% to the nearest integer, half up. Report realized fractions,
-including zero. Reset learning and compare deep versus shallow on that
-subset separately from main totals.
+| Configuration | Paths per primary | Branch choices per path |
+| --- | ---: | ---: |
+| C1 | 16 | 8 |
+| C2 | 64 | 8 |
+| C3 | 128 | 8 |
+| C4 | 16 | 32 |
+| C5 | 256 | 32 |
 
-**Coverage** tracks transformations reached during construction and
-application. A **suffix** is a path's final steps. [Guided](path_explorer.md)
-uses Bandit to learn from shared suffixes and coverage to break ties.
-**Random** samples unseen paths uniformly.
+### Selection before transfer
 
-Use Guided on all APIs. Pair both strategies across all five seeds on
-a sample fixed before testing. Group APIs by pilot input size and AD
-support. Include every nonempty group. Record boundaries, sample sizes,
-selection seeds and IDs. Match corpus, order, resources, vocabulary,
-parameter policy and budgets. Reset learning between APIs, strategies and studies.
+Publish all five results. Use the following fixed ranking on full records
+after mandatory recovery. Pool counts across all scheduled APIs and seeds,
+without averaging per-API rates. Use the same frozen eligible primary
+list as denominator for both yields. Rank by exact totals in this order.
 
-| Strategy | `strategy` | `guided` | `suffix_depth` | `coverage_guidance` |
-| --- | --- | --- | --- | --- |
-| Guided | `bandit` | true | `adaptive` | true |
-| Random | `random` | false | unused | unused |
+1. Maximize distinct changed primary keys verified at target entry under
+   FR-4 with at least one eligible RO pass or mismatch. Count once per
+   source ID, device, primary and observed key across paths and modes.
+2. Maximize mutant cases with at least one such verdict, once per case ID
+   even if multiple checks qualify.
+3. Minimize total additional CPU time in recorded integer nanoseconds
+   through search, execution, comparison, filtering, logging and recovery,
+   including partial work. Break exact ties by lowest configuration number.
 
-Defer Greedy, fixed suffix depths 1, 2 and full, and adaptive Bandit without
-coverage guidance until a reproducible detection or cost difference warrants
-a separate study.
+Credit only observed successes for interrupted items. Keep unvisited
+primaries in the denominator. Show missing items and gaps separately,
+never as passes. Report undefined rates for zero denominators. With no
+eligible verdict anywhere, an unknown common corpus, missing item records
+or incomplete cost measurements, report selection unavailable and defer
+transfer. A documented timeout with known costs is a record.
+
+Exclude defect counts from selection. Publish the ranking inputs and
+freeze the winner for every other baseline without further tuning.
+Use these same runs and seeds for evaluation. Label NablaFuzz estimates
+as subject to selection bias. There is no independent validation run.
 
 ## Research questions and required reporting
 
-Report per-seed outcomes, paired differences, medians, ranges and distinct
-confirmed causes across seeds. Show denominators for all APIs and the common
-eligible subset. Count attempts, sources, targets reached, eligible primaries,
-constructed groups, retained keys, verified arrivals and comparisons by mode.
-Separate missing input, unsupported, skipped, timeout, crash and integration
-failures.
+Show all APIs and those with eligible evidence in all five searches for
+the same seed. Report per-seed outcomes, paired
+differences, medians and ranges over available seeds with sample counts.
+Report attempts, sources, targets reached, eligible primaries, constructed
+groups, retained keys, verified arrivals and comparisons by mode. Separate
+missing input, unsupported, skipped, timeout, crash and integration failures.
 
-1. **Effectiveness.** Which defects did each workflow find or miss?
-   Separate shared and exclusive causes, rediscoveries and new defects
-   (including zero). Show raw differences, post-filter counts, grouped
-   suspects (unexplained discrepancies), review outcomes and first-hit times.
-2. **Oracle contribution.** Show differences and intersections across the
-   five controlled rows by mode and order. Report rates of surviving copying,
-   reaching AD and qualifying for comparison. Distinguish unavailable from
-   agreeing checks.
+1. **Effectiveness.** For each configuration form sets of confirmed
+   numerical root causes detected by native checks on originals (O),
+   native checks on verified mutants (M) and RO (R). Require FR-4 and
+   FR-5 evidence for attribution on the same logical inputs. Report all
+   intersections and exclusive regions, including zeros. The combined
+   result is `O ∪ M ∪ R`. Mutation adds
+   `M − O` and RO adds `R − (O ∪ M)`. Report unmatched cases separately.
+   Apply applicable native filters before grouping, including duplicates.
+   Show raw and post-filter counts, suspects, review outcomes, first hits
+   and rediscoveries. Only verified common causes justify merging across
+   APIs, seeds, configurations or baselines. Preserve every detection's
+   baseline, configuration or shared native ID, seed, source, case, mode,
+   order, check and evidence. Publish the tuning union separately from
+   the selected configuration and the cross-baseline union.
+2. **Oracle contribution.** Split R by RO-Value and RO-Jacobian and show
+   overlap by mode and order. Report rates of surviving copying, reaching
+   AD and qualifying for comparison. Distinguish unavailable from agreeing
+   checks.
 3. **Representation properties.** Within each API, element type and mode,
    report disagreements per verified eligible comparison and sample sizes.
    Include nonstandard and zero strides, offsets, overlapping views, deferred
    sign or conjugation, channels-last storage (adjacent channel elements)
    and combinations. These groups overlap. Report associations only.
-4. **Efficiency.** Compare full runs and two predefined limits per API and
-   seed, equal target calls and equal [elapsed work time](parallel_execution.md#fr-2--own-each-item-once).
-   Follow execution order.
-   Charge partial work and every actual call in repeats, Jacobians, numerical
-   checks, gradient functions and filtering. Credit only evidence complete
-   by the cutoff. For RO checks use the [first recoverable verdict commit](oracle.md#fr-2--pair-selection-and-execution)
-   for each limit. Separate provisional snapshots from sealed call reports
-   and retained findings from budgeted counts.
-   Mark missing or uncertain pairs unavailable.
+4. **Efficiency.** For each API and seed, charge shared native work B
+   once in actual totals (`B + sum(extra_i)`). Show each configuration's
+   incremental work and full attributed cost `B + extra_i`. Include
+   post-run filtering. Report review and replay separately. Shared
+   observations cannot establish independent equal-time performance.
+
+   Report full results and separate predefined target-call and
+   [work-time](parallel_execution.md#fr-2--own-each-item-once) limits.
+   For attributed reports prefix each search's local counters with B's
+   corresponding total, preserving original item counters and commits.
+   Count every call at entry including repeats, Jacobians, numerical
+   checks, gradient functions and filtering. Charge partial work. Apply
+   [first recoverable verdict and sealing rules](oracle.md#fr-2--pair-selection-and-execution)
+   independently to each limit. Keep provisional snapshots, sealed call
+   reports and late findings separate. Credit only evidence complete
+   by each cutoff. Mark uncertain credit unavailable.
 
 Report sources reached, paths, new keys and classes, coverage, verified
 cases per CPU-hour, allocated and consumed CPU-hours, elapsed time, bytes
 written and retained, and phase costs including generation, logging,
-recovery, verification and review. Report the strategy sample separately.
+recovery, verification and review.
 Coverage alone cannot establish detection.
 
 ## Example and acceptance criteria
@@ -363,7 +377,7 @@ modes and five passes. Replay without regeneration or search.
 
 | Requirement | Evidence for acceptance |
 | --- | --- |
-| FR-1–2 | Verify both runs use the same PyTorch 1.11.0 CPU build. With Mirage disabled, match native results on crashes, unstable repeats, NaNs, skips and numerical failures. Verify the two-pass gate, second program and four filter directories. |
+| FR-1–2 | Verify originals and mutants use the same PyTorch 1.11.0 CPU build. With Mirage disabled, match native results on crashes, unstable repeats, NaNs, skips and numerical failures. Verify the two-pass gate, second program and four filter directories. |
 | FR-3–4 | Check all ten fresh direct calls, derivative calls, perturbations and filter calls. Forced copying at entry records layout loss. Failed injection leaves bindings and the next case intact. |
 | FR-4–5 | Test repeated inputs, shared views, deferred flags and multiple outputs. Retain valid reverse evidence for zero stride despite unavailable checks. Enabling RO adds no calls. |
 | FR-2, FR-5 | Mismatched or one-sided second-order inputs retain native findings without mutation credit. |
@@ -378,4 +392,8 @@ modes and five passes. Replay without regeneration or search.
 | FR-5–6 | Commit at exactly N target calls and count once at limit N. In a separate run compute at N but commit during call N+1. Expect unavailable at N and one eligible comparison at N+1, even after recovery. |
 | FR-5–6 | After 9 seconds of work and 5 seconds of downtime, spend 0.5 seconds recovering and committing results on each side. Verify 9.5 seconds of work and 5 seconds reported separately. For an eligible RO verdict first committed at recovery end, expect unavailable at 9.25 seconds and one comparison at 9.5. Count overlapping writes once. With uncertain timing, verify unavailable time credit without changing call credit. |
 | FR-5–6 | After the last call N, recover a mismatch at N with and without a provisional report before recovery. Seal after inventory and commit. Expect the same one mismatch and one comparison in both runs. Preserve the provisional snapshot showing unavailable. In a separate run, let N+1 enter before recovery and verify N stays sealed and excludes that mismatch. |
-| FR-6 | Select five of 100 sources for depth. Verify both budgets, stable order, seeds, calls and initial learning state across uninterrupted CPU partitions. Report no-input APIs and timeouts separately. |
+| FR-6 | For each API verify seeds 42–44, three native streams and 15 searches with the exact table and length five. With 1,000 attempts and 137 eligible sources, all five searches receive the same 137 IDs, order, inputs, states and compatible evidence. Verify independent learning across configurations and stable decisions across uninterrupted CPU partitions. |
+| FR-6 | Stop generation at attempt 73 on timeout. Keep the committed prefix without replenishment. Report no-input APIs, failed attempts and unvisited primaries. Reject incompatible observations without repeating original calls. |
+| FR-6 | Two cases reaching one changed key for the same primary with five passes each yield one key and two cases. Verify more keys win first, then more cases, then lower CPU cost, then lower ID regardless of findings. Missing costs or zero verdicts throughout prevent transfer. Verify reuse of the selected row without another run or tuning on later baselines. |
+| FR-6 | With O={a}, M={a,b}, R={b,c}, credit b to mutation and c to RO. Retain a cause d found only by another configuration in the union. Confirming b again on another baseline preserves both records and one cause. |
+| FR-6 | With 10 native CPU seconds and five searches costing 2 seconds each, report 20 actual seconds and 12 attributed per configuration. A verdict committed after 2 search calls following 10 native calls first qualifies at attributed call 12. |

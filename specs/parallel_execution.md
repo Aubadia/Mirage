@@ -43,9 +43,14 @@ assigned configurations in recorded order. Upstream scripts stay unchanged.
    before claiming work.
 3. Freeze `experiment.json` before testing. Include the list fingerprint,
    database snapshot, revisions, settings, allowed seeds, configuration
-   names and order, sampling assignments and resource limits. A new root
+   names and order, native dependencies and resource limits. A new root
    defaults to native CPU testing for the selected seed. Paired studies need
-   a prepared plan. Listing freezes only the list.
+   a prepared plan. For the [formal evaluation](nabla_fuzz.md#search-configurations),
+   schedule one native item before C1–C5 per API and seed. Bind all five
+   to the same immutable committed source sequence, including a verified
+   partial sequence after timeout. Record missing dependencies and stop
+   dependent work if identity or completeness of the sequence is uncertain.
+   Listing freezes only the list.
 4. Publish each complete file once by exclusive creation. Concurrent
    initializers must match the published files. Reject unlisted seeds,
    unknown configurations and changed lists, database snapshots or settings.
@@ -96,8 +101,8 @@ status and reconcile missing items.
    [source and primary order](nabla_fuzz.md#fr-6--reproducible-comparisons)
    and [feedback order](representation_mutation_engine.md#fr-3--search-and-retention)
    across partitions.
-5. Enforce the [study limit](nabla_fuzz.md#end-to-end-comparison) across
-   restarts. On both sides accumulate elapsed time per item as the union
+5. Enforce the [safety limits](nabla_fuzz.md#shared-native-stream) across
+   restarts. Accumulate elapsed time per item as the union
    of actual work intervals across launches, including recovery and
    durable writes. Count overlapping work once. Exclude downtime and
    report it separately. Never reset the budget or infer missing time.
@@ -260,6 +265,7 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
 | FR-1 | For five APIs, verify default 1–5, start 3 → 3–5, end 2 → 1–2, singleton 4–4 and listing without tests. Reject 0, 6, reversed or fractional bounds, empty or changed lists and changed database snapshots. |
 | FR-1–2 | Split 1–3 and 4–5. API 2 lacks inputs, API 3 keeps its index. Reject overlap 3–4 before testing. Excess CPUs get no empty ranges. |
 | FR-2 | When no limits intervene, splitting preserves case IDs, proposals, observations, counts and decisions. Repartition after interruption without double counting. |
+| FR-1–2 | Repartition after native completion. Verify five searches reference one unchanged native sequence per API and seed. Reject changed source identity. Preserve local budgets and count shared calls once in actual totals. |
 | FR-3 | Compare three lines, 37 fields and elapsed time against the upstream writer. `(PASS, ND_GRAD)` counts twice for one case. Simultaneous crashes keep separate programs. Early failure cannot inherit a stale program. |
 | FR-4 | Two hits on one signature yield two filter decisions and one representative. Keep a second signature separate on the same API. Replay a sampled success, changed layout and second-order failure. |
 | FR-5 | Interrupt after validation or flush, during rotation or filtering. Corrupt the current checkpoint or both. Test missing replay data. Where recoverable, match uninterrupted counts and next decision. |
