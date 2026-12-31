@@ -5,6 +5,11 @@ ablations, non-NablaFuzz workloads and failed launches. Each run must retain a
 durable local history **and** deliver its monitoring data to Grafana. A gap in
 either obligation must remain visible even when the research succeeds.
 
+If Grafana does not fully meet Mirage’s experiment logging or observability
+needs, the agent responsible for monitoring Mirage experiments may SSH
+directly into `mirage-grafana` and make necessary changes to the monitoring
+system, including ingestion, queries and dashboard panels.
+
 ## Current monitor capabilities
 
 The following facts come from the coordinator's verification. Writers append

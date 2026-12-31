@@ -85,3 +85,15 @@ stale equal-second replacement, missing key and route errors and list binding
 failure. The producer checks rejected null keys, null timestamps and GPU
 model strings. Admission, accounting, history and access examples remain
 review criteria. No runtime, service or experiment artifacts changed.
+
+## Grafana maintenance authorization
+
+- The owner authorized direct SSH access for the Mirage experiment monitoring
+  agent when Grafana falls short of logging or observability needs.
+- Place the grant before the proposed contract to keep it separate from
+  pending review. The introduction, FR-2 and FR-6 still govern dual retention,
+  generated program isolation, credential protection and blind selection.
+- Removing lines 8–12 restored the exact specification bytes at `65e863e2`.
+  All 17 local Markdown links and their applicable anchors passed across
+  both files, as did `git diff --check`. No runtime entry points or artifacts
+  changed. Unit, end-to-end and live service checks were outside scope.
