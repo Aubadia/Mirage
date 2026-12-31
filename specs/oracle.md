@@ -98,10 +98,10 @@ share storage. Never differentiate through construction. Record an actual
    from the mutant. Prefer contiguous references (adjacent elements in
    logical order), then the original within each priority level. Break
    remaining ties by the frozen, reproducible order, independent of dispatch
-   and completion order. Before finalizing each check, wait for a result
+   and completion order. Before selecting a reference, wait for a result
    or terminal status from every candidate that could still change the
-   selection, even if not yet dispatched. Record the finalization time,
-   selected execution ID and reference kind (`contiguous`, otherwise
+   selection, even if not yet dispatched. Record the selected
+   execution ID and reference kind (`contiguous`, otherwise
    `original` or `variant`). Skip if none qualify.
 2. Require the same program, exact framework build, device, mode, derivative
    order, non-tensor arguments, logical values, shapes, element types,
@@ -123,11 +123,21 @@ share storage. Never differentiate through construction. Record an actual
    Distinguish unused inputs from zero derivatives only when the producer
    preserves that distinction.
 
-At each budget cutoff, report any decision still pending as unavailable.
-Exclude it from the denominator and never backfill that cutoff report.
-On recovery restore the frozen order and pending decisions and count each
-committed decision only once. Never add executions or extend budgets to
-resolve a selection.
+Reference selection settles the pair. Computing the verdict supplies a
+result. For statistics, a check becomes final only at its first durable,
+recoverable verdict commit. Record the item's cumulative elapsed time and
+target call count at that commit, carrying both across restarts. Count
+each target call at entry, including interrupted calls.
+
+Apply the two reporting limits independently. A commit qualifies at time
+`T` if its elapsed time is `<= T`, and at call limit `N` if its count is
+`<= N` (before call `N+1` starts). Without a qualifying commit, report
+the check as unavailable and exclude it from that denominator. Use the
+original commit values even for reports first produced later. Never
+backfill an earlier cutoff. Retain late verdicts in the final record.
+[Recovery](parallel_execution.md#fr-5--resume-with-two-checkpoints)
+must complete supported decisions. Neither selection nor recovery may
+add target calls or extend budgets.
 
 The RO never invokes the API or computes derivatives, even for a missing
 reference. Keep native classifications separate and charge reproduction

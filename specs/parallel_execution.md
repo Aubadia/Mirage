@@ -215,10 +215,12 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
    for validated groups, replay data and learning. Flag incomplete traces.
 2. Save item and plan IDs, next position, spent budgets, pending groups, source
    and random states, search decisions, coverage, counts, committed lengths
-   and filter backlog. Preserve frozen candidate lists, pending selections
-   and finalized decisions with reference IDs and finalization times by
-   case, check and mode. Retain the preceding learning snapshot and ordered
-   commits until the next valid primary boundary.
+   and filter backlog. Preserve frozen candidate lists and pending selections.
+   Keep durable selection evidence and required snapshots until the
+   verdict commits.
+   Keep the reference ID, verdict and [first commit time and call count](oracle.md#fr-2--pair-selection-and-execution)
+   together by case, check and mode. Retain the preceding learning snapshot
+   and ordered commits until the next valid primary boundary.
 3. Flush data before committing case IDs and file lengths. Verify the new
    checkpoint before rotating atomically. Keep one valid generation during
    rotation and all material needed by either generation. Verify both before
@@ -228,7 +230,18 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
    uncommitted data, even complete lines.
    Verify identities, files and counts. Stop on ambiguity or loss of both
    checkpoints.
-5. Preserve interrupted calls as incomplete, with costs as lower bounds.
+5. On every recovery inventory all expected RO checks against committed
+   verdicts, including cases with no recorded selection yet. Reuse each
+   first commit unchanged and count it only once across crashes, recovery
+   and replay. For each unfinished check with sufficient durable
+   observations and selection evidence, restore the frozen order, apply
+   [Oracle FR-2 and FR-3](oracle.md#fr-2--pair-selection-and-execution)
+   and durably commit the result, including mismatches, even after budget
+   expiry. Use the actual recovery commit time and call count. Keep
+   unresolved candidates pending and identify missing evidence explicitly.
+   Record reasoned skips for established ineligibility. Never infer missing
+   observations, repeat target calls or extend execution limits.
+6. Preserve interrupted calls as incomplete, with costs as lower bounds.
    Resume only within remaining budgets and valid state. Rebuild summaries
    from commits without duplicate rows. Verify replay references, counts
    and final status before retiring temporary state.
@@ -243,6 +256,7 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
 | FR-3 | Compare three lines, 37 fields and elapsed time against the upstream writer. `(PASS, ND_GRAD)` counts twice for one case. Simultaneous crashes keep separate programs. Early failure cannot inherit a stale program. |
 | FR-4 | Two hits on one signature yield two filter decisions and one representative. Keep a second signature separate on the same API. Replay a sampled success, changed layout and second-order failure. |
 | FR-5 | Interrupt after validation or flush, during rotation or filtering. Corrupt the current checkpoint or both. Test missing replay data. Where recoverable, match uninterrupted counts and next decision. |
+| FR-5 | Crash after committing all required observations and selection evidence but before committing the verdict. Recover a mismatch after the time cutoff and retain it once. Verify unavailable and no denominator entry at the earlier cutoff. Crash just after commit and repeat recovery and replay. Verify unchanged first commit values and counts. With insufficient observations or an unresolved higher priority, verify the recorded gap or pending selection and no invented verdict or target call. |
 
 Pilot these scenarios before scaling. Time generation, search, native calls,
 comparison, filtering and persistence. Report CPU time, peak memory, disk

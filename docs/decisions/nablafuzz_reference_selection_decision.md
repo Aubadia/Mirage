@@ -8,7 +8,9 @@ Jacobians. Allow eligible same-source variants as references. Cover sorting
 and lost representations in acceptance examples. Freeze the candidate list
 at search end, wait for possible higher priorities, preserve cutoff results
 and prevent duplicate counts on recovery. Keep native labels, calls and
-budgets unchanged. Only specifications and this log are in scope.
+budgets unchanged. The owner subsequently required first recoverable
+commit as the statistical boundary and mandatory recovery of all decisions
+supported by durable evidence. Only specifications and this log are in scope.
 
 ## Inherited behavior
 
@@ -49,10 +51,22 @@ budgets unchanged. Only specifications and this log are in scope.
   requesting work or extending limits. Record finalization time so a later
   result cannot change an earlier denominator. Preserve pending state and
   committed decisions by case, check and mode across recovery.
+- The first durable, recoverable verdict commit makes the finalization
+  time in `12c9daeb` precise. Selection and computation alone leave no
+  recoverable verdict. Preserve elapsed time and calls charged at that
+  commit across restarts so delayed reporting cannot shift either cutoff.
+  Apply the two limits separately and inclusively. Charge a call at entry
+  so a commit during call N+1 cannot qualify for the first N calls.
+- Inventory unfinished comparisons on every recovery. Retain sufficient
+  snapshots and selection evidence until the verdict commits because
+  fingerprints alone cannot reproduce a numerical mismatch. Mandatory
+  comparison of saved evidence preserves late findings without reopening
+  the execution budget or backdating a verdict. Reuse the first commit
+  to prevent duplicate credit.
 
 ## Verification and limits
 
-- The prior two commits passed staged checks. Their range checks lacked
+- The first two commits passed staged checks. Their range checks lacked
   the decision file because authorization then covered specifications only.
   The owner now authorized this consolidated log.
 - `git diff --check`, `git diff --cached --check` and
@@ -67,3 +81,11 @@ budgets unchanged. Only specifications and this log are in scope.
 - These are specification checks. No implementation, tests, experiments,
   baseline execution or external synchronization occurred. Independent
   review and runtime verification remain outstanding.
+- For the recovery revision, the staged repository and whitespace checks
+  passed. A local check resolved 50 Markdown anchors and preserved the
+  acceptance cases in all three changed specifications from `12c9daeb`.
+  Tracing the fixtures gives no credit at 10 seconds for a verdict
+  computed at 9 and committed at 11, and one comparison at 11. Likewise,
+  the first commit during call N+1 misses N even after recovery. Reviewed
+  recovery before and after commit, repeated crashes and missing evidence
+  against Parallel Execution FR-5. Runtime behavior remains untested.
