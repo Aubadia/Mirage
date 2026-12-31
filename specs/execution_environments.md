@@ -73,6 +73,30 @@ tensor operations, mutation, checks and replay in that native runtime.
 Never transfer live tensors, pair Oracle observations across builds or
 use another environment's evidence to fill gaps or resume work.
 
+For [framework line coverage](nabla_fuzz.md#rq2--framework-line-coverage)
+only, freeze a separate instrumented replay plan and image under FR-1–2
+with the same source revisions and numerical settings. Verify parity and
+isolation across all arms. Reconstruct from saved material and compare
+against campaign records for validation only. Keep ordinary replay,
+recovery and all campaign measurements in the original image.
+
+Freeze the [slot cap](parallel_execution.md#fr-1--select-a-range-from-a-fixed-list),
+core and NUMA placement rules, memory and process limits, supervisor
+reserves and thread settings before formal comparisons. Dynamic dispatch,
+repartitioning and equivalent core changes within that policy preserve the
+plan. Changing the policy requires a new root.
+
+Before claims, intersect the actual [Slurm allocation](https://slurm.schedmd.com/cpu_management.html)
+with effective affinity and CPU limits. Count distinct physical cores once
+across SMT siblings. Reserve at least one separate core for supervision and
+one disjoint core per slot including descendants. Require the effective
+memory quota to cover supervisor and shared overhead plus all concurrent
+worker trees at their limits. Check process and storage quotas too.
+Block insufficient or unverifiable capacity. Before imports, limit PyTorch
+and numerical libraries to one thread. Verify effective bindings and thread
+limits at each entry. Record allocation, socket, core, SMT and NUMA topology,
+actual bindings, limits and peak memory by slot and node.
+
 For NablaFuzz, first require [disabled-adapter parity](nabla_fuzz.md#fr-1--native-baseline-comparison)
 with untouched upstream under FR-4 isolation. With identical records and
 controlled draws, match native generation, argument mutations, inputs and
@@ -80,20 +104,23 @@ failure counts. Then use the same frozen successes and failures to match
 native checks, gates for both derivative orders, labels and filters.
 Block formal testing on any unexplained difference or unsafe control.
 
-- Per API and seed, [generate and execute originals once](nabla_fuzz.md#fr-2--generation-and-native-execution).
+- Per API and seed, [generate and execute shared originals once](nabla_fuzz.md#fr-2--generation-and-native-execution).
   The committed native stream is the w/o result. Under [FR-6](nabla_fuzz.md#fr-6--reproducible-comparisons),
-  C1–C5 each read that same sealed sequence with independent search state.
+  C1–C5 and A1–A6 each read that same sealed sequence with independent search state.
   Accept a verified partial sequence after timeout. Never regenerate or
-  rerun originals to supply missing observations.
+  rerun originals to supply missing observations. Keep
+  [Extended sampling](nabla_fuzz.md#rq5--equal-cpu-hour-efficiency)
+  separate from the shared corpus.
 - The adapter calls the [Engine](representation_mutation_engine.md#fr-1--mutation-interface)
   for eligible groups, [rebuilds after copying](nabla_fuzz.md#fr-4--preserve-the-representation-through-input-copying)
   and verifies actual target inputs. Preserve native gates and filtering.
   The [Oracle](oracle.md#fr-2--pair-selection-and-execution) compares
   eligible snapshots without extra target calls.
 
-For read-only reporting, publish the five exploratory rows and their union
+For read-only reporting, mask findings in all five exploratory rows
 before [selection](nabla_fuzz.md#selection-before-transfer). Freeze the
-choice before evaluating other baselines, viewing their results or building
+choice before releasing findings and their union, evaluating other
+baselines, viewing their results or building
 the transfer table. For transfer, verify each detection against its plan, corpus,
 environment, frozen choice and source links. Reject misplaced evidence.
 Merge only confirmed causes from selected results, retaining decisions and
@@ -133,7 +160,7 @@ including pending Oracle decisions and first commits.
 ## Example and acceptance criteria
 
 With a prepared NablaFuzz plan, run one API at seed 42 through the proposed
-`mirage nabla-fuzz` command. Check one native item and five searches against
+`mirage nabla-fuzz` command. Check one native item and five tuning searches against
 one SIF hash and one ordered corpus fingerprint. For an eligible mutant,
 trace the copied group through entry verification to its Oracle verdict.
 Discard worker directories and resume in another range. Recover the same
