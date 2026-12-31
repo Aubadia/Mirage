@@ -18,6 +18,11 @@ Mirage refreshes about every 30 seconds. Neither interval guarantees delivery.
 | Coverage | Item key plus `n_paths` | `n_classes` |
 | Finding | `record_id` | Shared fields and `oracle`, `path`, `signature` |
 
+`ingest.py` routes on `e["type"]` (`item`, `coverage`, `finding`), reads keys
+with `e[c]` and other columns with `e.get(c)`, and serializes extra fields as
+JSON in `extra`. Item `gpu` is an integer device index or null for CPU.
+Finding `path` is text. Serialize the ordered list before binding it.
+
 `ts` is integer epoch seconds. Upserts accept incoming `ts >=` stored `ts`,
 so an older payload replayed in the same second can overwrite a newer one.
 Only items populate the run dropdown. The curve averages `n_classes` by
@@ -31,8 +36,10 @@ history. Neither changes the [component interfaces](architecture.md#shared-contr
 
 ### FR-1 — Identify the work
 
-Before launch, exclusively register a globally unique `run` under
-`/work/asciibase64/`. Freeze a manifest with the workload inventory, real
+Before validation, an independent supervisor must durably reserve a globally
+unique `run` under `/work/asciibase64/` by exclusive creation. Record failed
+initialization even without a plan or units. Freeze a manifest with the
+workload inventory, real
 baseline and configuration names, units, metric definitions, budgets and
 references to code revisions, environment, data, settings, seeds and replay
 material. Preserve native identifiers and [replay evidence](architecture.md#oracle-boundary-and-replay).
@@ -44,10 +51,10 @@ Record Slurm job, array task, restart and placement when applicable. Allocate
 a unique writer ID by exclusive reservation across runs and restarts. Give
 each writer a private local segment and a distinct monitor filename, including
 after handoff. Never share an append stream. Identify each event by run,
-writer and increasing sequence. Bind it to unit, attempt, observation time,
+writer and increasing sequence. Bind it to run or unit scope, attempt, observation time,
 source commit or lifecycle transition and schema version. Preserve identifiers
 on delivery retries. Persist a globally unique finding `record_id` per source
-occurrence and check across retries. Repeated symptoms may share a signature.
+occurrence, check and mode across retries. Repeated symptoms may share a signature.
 
 ### FR-2 — Commit locally first
 
@@ -77,28 +84,45 @@ occurrence and check across retries. Repeated symptoms may share a signature.
    A remote outage leaves a durable backlog. Continue while local durability
    and existing resource limits permit.
 
-### FR-3 — Map only supported observations
+### FR-3 — Make every run queryable
 
-Freeze and validate a one-to-one mapping of logical units to item keys before
-export. Use the real configuration, seed and API. For a seedless study,
-non-API unit, repeated key across devices or unavailable field, keep the
-native dimensions locally. Require a reviewed, reversible monitor mapping
-or schema extension before sending affected rows. Never invent a seed,
-placeholder API, GPU, zero count or extra item to populate a dropdown.
-Omit optional fields only with verified receiver support. Record each blocked
-projection with its reason and retain it for later delivery.
+**Required monitor extension, currently unimplemented.** Add a run index
+keyed by `run` and history keyed by `(run, writer, seq)`. Ingest each committed
+transition and metric once, rejecting conflicting duplicates. Store source
+order, scope, attempt, observed time, status, reason, native dimensions and
+named measurements with units and availability. Assign stable unit IDs unique
+within the run independently of item keys. Update the index only from ordered
+supervisor transitions. In Grafana query this index for a new run selector
+showing latest state, history, units and metrics even for runs without items.
+Apply FR-6 access controls throughout.
+
+Require this route from registration through reconciliation. During outages
+queue and backfill all events. Delivery remains incomplete until readback and
+panel verification. Neither `extra` nor the current dropdown supplies this route.
+
+Also export compatible legacy rows. Require complete, unique item keys across
+the frozen inventory. Send all colliding units, seedless or non-API work and
+unsupported measurements through the extension without synthetic items.
+Preserve real configuration names. Validate non-null keys, type, timestamp
+and scalar columns. Distinguish measured zero from unknown or inapplicable
+values. Record reasons in history and use null only where supported.
+Never infer optionality from `e.get`.
 
 - Project active work as `running`, verified successful completion as `done`
   and actual unit crashes as `crash`. A suspect can accompany completion.
-  A failed case need not crash the unit. Preserve unsupported transitions
-  locally and flag potentially stale monitor state until representable.
-- Use measured elapsed work under the experiment's accounting rules.
-  Require matching scope, units and semantics for every counter, including
-  `n_new`. Keep [construction and forward evidence](coverage_and_deduplication.md)
-  separate. Never substitute draws, line coverage or finding counts for paths,
-  or sum per-primary classes as distinct classes. Export coverage only for
-  comparable path and class observations. Keep unsupported metrics and their
-  units locally. Never rename a baseline to enter the curve.
+  A failed case need not crash the unit. Show interruptions and other
+  unsupported states in the run view and identify stale legacy snapshots.
+- For [parallel items](parallel_execution.md#fr-2--own-each-item-once),
+  `elapsed_s` measures the union of work intervals across attempts, including
+  recovery and durable writes, excluding queue waits and downtime. Preserve
+  lower bounds separately. Never substitute CPU, upload or wall-clock age.
+- Proposed single-primary mapping from the [coverage report](coverage_and_deduplication.md#fr-3--coverage-report):
+  `n_paths` counts attempted paths including failures, `n_new` counts cumulative
+  unique representation keys and `n_classes` counts cumulative unique classes,
+  both excluding baseline novelty. Preserve construction and forward evidence
+  separately. Confirm receiver semantics before using this mapping. Otherwise
+  keep named metrics in the extension without summing across primaries.
+  Never rename a configuration to enter the curve.
 - Link each finding to its committed check, actual ordered path, signature
   and evidence. Preserve [review status](oracle.md#fr-4--review-and-attribution)
   locally. A finding alone establishes no confirmed defect.
@@ -114,23 +138,22 @@ These proposed local events use short IDs. The manifest binds unit `u1` to
 {"v":1,"run":"r7","unit":"u1","attempt":"a2","previous":"a1","writer":"w2","seq":1,"ts":1800000010,"event":"resume","source":"s3"}
 ```
 
-Candidate item, coverage, finding and final item payloads for the resumed
-attempt follow. Assume verified compatible counters and device metadata.
-These illustrate field values only. Row routing, required fields, wire types
-and acceptance by the receiver still need verification.
+Current-route wire examples for the resumed attempt assume the proposed
+counter mapping. The extra `source_ref` is an opaque audit reference.
 
 ```jsonl
-{"run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000011,"status":"running","host":"node2","gpu":"H200","elapsed_s":3,"n_paths":2,"n_new":1}
-{"run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000011,"n_paths":2,"n_classes":2}
-{"run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000012,"record_id":"r7-u1-c2-value","oracle":"RO-Value","path":["transpose"],"signature":"sig7"}
-{"run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000013,"status":"done","host":"node2","gpu":"H200","elapsed_s":5,"n_paths":2,"n_new":1}
+{"type":"item","run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000011,"status":"running","host":"node2","gpu":0,"elapsed_s":3,"n_paths":2,"n_new":3}
+{"type":"coverage","run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000011,"n_paths":2,"n_classes":2}
+{"type":"finding","run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000012,"record_id":"r7-u1-c2-value","oracle":"RO-Value","path":"[\"transpose\"]","signature":"sig7","source_ref":"s7"}
+{"type":"item","run":"r7","config":"random","seed":42,"api":"torch.square","ts":1800000013,"status":"done","host":"node2","gpu":0,"elapsed_s":5,"n_paths":2,"n_new":3}
 ```
 
 ### FR-4 — Deliver and recover in order
 
 1. Serialize each projected key across all writers and attempts under one
    fenced owner. Verify prior shutdown and transfer durable state before
-   takeover. Reject superseded owners and stale source revisions. Persist
+   takeover, including the last assigned second and unsent bytes per key.
+   Reject superseded owners and stale source revisions. Persist
    source order, key, payload bytes, digest and last assigned timestamp
    before sending. Fence ledger updates and sends against the current token.
    Different payloads for a key require strictly increasing
@@ -140,8 +163,9 @@ and acceptance by the receiver still need verification.
 2. Drain committed records asynchronously with bounded timeouts, backoff
    and durable retry state. Resume after job exit from the ledger. Retry an
    uncertain append with the same identity, bytes and timestamp after checking
-   remote file integrity. Quarantine a torn tail and use a fresh reserved
-   stream if necessary. Never append to a partial line. Duplicate delivery
+   remote file integrity. Seal torn streams against further writes, preserve
+   evidence and resend the whole uncertain record in a fresh reserved file.
+   Reconcile preceding lines too. Duplicate delivery
    must converge by key and timestamp even if files ingest out of order.
    Keep attempt history locally even when a newer snapshot supersedes a row.
 3. On Slurm warning stop dispatch, save state at safe boundaries and drain
@@ -176,18 +200,44 @@ Keep research outcome, local completeness and remote delivery independent.
 Claim verified Grafana delivery only for reconciled projections with ingestion
 and applicable display evidence. Report unsupported views, missing evidence
 and undelivered data explicitly. Never claim full coverage while gaps remain.
-Transport protocol, authentication, acknowledgments, readback access, field
-optionality, counter definitions and additional panels remain unverified.
-Universal display requires reviewed support for missing dimensions, outcomes,
-metrics and configurations. Local retention alone leaves that obligation open.
+Transport, authentication, receipts, readback access, remaining field
+constraints, counter semantics and additional panels require verification.
+
+### FR-6 — Protect blind selection
+
+Follow [selection before transfer](nabla_fuzz.md#selection-before-transfer).
+Until a verified freeze, give the selector only the deterministic post-recovery
+C1–C5 table in fixed order. Allow configuration ID, endpoint C++ and Python
+line counts and denominators, both pooled yields and their common eligible
+primary denominator, additional CPU nanoseconds and predefined availability
+flags. Combine passes and mismatches. Withhold verdict splits, findings,
+labels, overlaps and traces. Expose no outcome-dependent formatting,
+ordering, annotations, links or metadata.
+
+Separate operator and selector identities and storage permissions. Deny
+selectors access to raw logs, dashboards, data sources, exports, alerts,
+caches and sync reports, including file sizes, timestamps, retry counts and
+backlog patterns. Show true run status only to independent authorized operators.
+Hold restricted results in a private durable queue until release. If isolation
+cannot be proved, withhold affected exports and report the gap privately.
+
+Retain the exact reviewed table and its digest. Verify a separate immutable
+decision binding that digest, experiment version, decision maker, timestamp,
+rationale and one `C*` with all parameters before release or other baseline
+evaluation or access to its results. Missing, unavailable or inconsistent selection keeps the gate
+closed. Audit authorization, then backfill restricted history in source order,
+verify delivery under FR-5 and publish full reports separately. Never retune.
 
 ## Acceptance examples
 
 | Requirements | Scenario and expected evidence |
 | --- | --- |
 | FR-1–3 | Two array tasks start together. Distinct files and IDs survive restart. Reject a second owner for the same item. A credential in an error appears in neither copy. |
-| FR-2–3 | A seedless throughput pilot records 18 cases/s locally. Report blocked mapping, with no fake API or coverage. A real `C1` item with compatible fields retains its name and can populate the dropdown without a curve. |
+| FR-2–3 | Read back and locate a failed initialization with zero items, an interrupted run and a seedless non-API pilot at 18 cases/s in the new Grafana view. Two devices sharing one legacy key show two units and no legacy item. A compatible `C1` keeps its name without a legacy curve. |
 | FR-2–4 | Full local disk stops affected work safely. A disconnected monitor leaves pending rows. After reconnect and a lost append receipt, duplicate retries yield one finding per record ID. |
-| FR-3–4 | Running and crash arrive within second 100. Assign crash at 101 or later. Replay running at 100 after restart and retain crash. Reject different bytes at the same key and timestamp. |
+| FR-3–4 | Running and crash arrive within second 100. Transfer ownership at clock 98. Fence the old writer and wait until at least 101 for crash. Replay running at 100 after restart and retain crash. Reject different bytes at the same key and timestamp. |
 | FR-4 | Kill after a committed success before logging it. Two reconciliations produce one recovered completion and no target calls. Without completion proof, preserve the interruption or gap and remaining budget. |
 | FR-5 | Two eligible rows in the same curve group at four paths have two and four classes. Verify mean three in Grafana. A successful append followed by absent rows remains unverified even after both refresh intervals. |
+| FR-3–4 | Two paths yield three new keys in two classes. Expect `n_new=3`, then no increase on duplicate keys. Distinguish zero discoveries from unavailable counts. Work intervals [0,3], [2,4], [9,10] give five seconds. |
+| FR-3–4 | Disconnect halfway through a finding. After restart ingest its complete retry twice and a second occurrence with the same signature. Expect two IDs and two rows. Reject a list bound directly to `path`. |
+| FR-6 | Swap C1 and C5 mismatches with allowed fields fixed. Require byte-identical selector output and no observable alert or queue delta. Reject a mismatched decision digest. After valid freeze verify both original distributions in backfilled reports. |

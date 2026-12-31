@@ -20,3 +20,38 @@ Define local retention and Grafana delivery for every future Mirage experiment, 
 ## Verification
 
 Reviewed the three-file diff against the request and the linked contracts, including recovery after allocation loss and the distinction between symptoms and confirmed defects. The README leads to the single draft. No CLI or runtime selection changed. Local Python checks resolved all 13 local links including anchors and parsed seven JSONL objects with integer timestamps. `git diff --check`, `git diff --cached --check` and `python3 -B scripts/repository_checks.py staged` passed. These checks establish document consistency only. Live delivery and human approval remain outside this review draft.
+
+## Review revision
+
+The follow-up asks for universal Grafana status, blind selection safeguards
+and local wire validation. Work resumed on the clean task branch at
+`cbee381f0b64d59741558d49655dbcf214ceb873`, directly above the original
+base. The coordinator verified routing, column lookup, extra JSON, GPU
+indices and text paths. This supersedes the initial routing uncertainty and
+the initial example's model name and list. Only the draft and this log change.
+
+The base [selection rules](../../specs/nabla_fuzz.md#selection-before-transfer)
+already restrict selector inputs and require an immutable human choice.
+They do not specify monitor isolation or delivery timing. Extend those
+protections to side channels and delayed release, keeping operational status
+available only to independent operators. No change to selection criteria.
+
+A separate run index and immutable event history supersede local-only handling
+of unsupported projections. They preserve truthful status without changing
+item statistics. They require new ingestion and Grafana support. The proposed
+single-primary counters follow Coverage FR-3, so three new keys can yield two
+classes. Monitor semantics still need confirmation. Parallel elapsed time
+follows FR-2 across attempts.
+
+### Revision checks
+
+A Python heredoc used SQLite `:memory:` with memory-only temporary storage
+and a model of the supplied routes, keys, column lookups and upsert rule.
+All four wire objects bound successfully, including serialized path and extra
+JSON. Reverse replay retained completion, distinct occurrences stayed separate,
+CPU null and zero remained distinct from missing counts. Missing routes and
+keys failed lookup. Validation rejected a GPU model string, null key and null
+timestamp. A list failed SQLite binding and a stale equal-second update
+overwrote completion as expected. This checks examples only. No live receiver,
+transport, dashboard or access policy was exercised. Cross-contract review
+and local checks covered 16 links including anchors and seven JSONL objects.
