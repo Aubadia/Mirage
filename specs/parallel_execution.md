@@ -161,7 +161,8 @@ recovery and cleanup. Omit per-success scripts in `pass/` and `all/`.
 
 Commit coverage and search costs per primary, even with zero results.
 Record generation failures and exclusions separately from completed tests.
-Link later filter and review decisions by case ID without rewriting cases.
+Link later [reference decisions](oracle.md#fr-2--pair-selection-and-execution),
+filter and review decisions by case ID without rewriting cases.
 
 Target **256–512 bytes** per success on average without dropping evidence.
 Report inputs, shared records, indexes, temporary files, checkpoints,
@@ -214,7 +215,9 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
    for validated groups, replay data and learning. Flag incomplete traces.
 2. Save item and plan IDs, next position, spent budgets, pending groups, source
    and random states, search decisions, coverage, counts, committed lengths
-   and filter backlog. Retain the preceding learning snapshot and ordered
+   and filter backlog. Preserve frozen candidate lists, pending selections
+   and finalized decisions with reference IDs and finalization times by
+   case, check and mode. Retain the preceding learning snapshot and ordered
    commits until the next valid primary boundary.
 3. Flush data before committing case IDs and file lengths. Verify the new
    checkpoint before rotating atomically. Keep one valid generation during

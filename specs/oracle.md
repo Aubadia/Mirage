@@ -91,13 +91,18 @@ share storage. Never differentiate through construction. Record an actual
 
 ## FR-2 — Pair selection and execution
 
-1. Choose among eligible observations of the original and other variants
+1. At search end, freeze and record the ordered list of candidate IDs
+   for the same source in that batch, including undispatched candidates.
+   Choose among eligible observations of the original and other variants
    of the same source with a different [key](coverage_and_deduplication.md#fr-2--representation-deduplication)
    from the mutant. Prefer contiguous references (adjacent elements in
    logical order), then the original within each priority level. Break
-   remaining ties by a fixed, reproducible candidate order independent of
-   completion order. Record the selected execution ID and reference kind
-   (`contiguous`, otherwise `original` or `variant`). Skip if none qualify.
+   remaining ties by the frozen, reproducible order, independent of dispatch
+   and completion order. Before finalizing each check, wait for a result
+   or terminal status from every candidate that could still change the
+   selection, even if not yet dispatched. Record the finalization time,
+   selected execution ID and reference kind (`contiguous`, otherwise
+   `original` or `variant`). Skip if none qualify.
 2. Require the same program, exact framework build, device, mode, derivative
    order, non-tensor arguments, logical values, shapes, element types,
    required sharing, gradient policy, random choices and settings. Check the
@@ -117,6 +122,12 @@ share storage. Never differentiate through construction. Record an actual
    as unavailable. Never fill missing blocks with zeros.
    Distinguish unused inputs from zero derivatives only when the producer
    preserves that distinction.
+
+At each budget cutoff, report any decision still pending as unavailable.
+Exclude it from the denominator and never backfill that cutoff report.
+On recovery restore the frozen order and pending decisions and count each
+committed decision only once. Never add executions or extend budgets to
+resolve a selection.
 
 The RO never invokes the API or computes derivatives, even for a missing
 reference. Keep native classifications separate and charge reproduction

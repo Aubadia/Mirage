@@ -341,7 +341,8 @@ failures.
    seed, equal target calls and equal elapsed time. Follow execution order.
    Charge partial work and every actual call in repeats, Jacobians, numerical
    checks, gradient functions and filtering. Credit only evidence complete
-   by the cutoff. Mark missing or uncertain pairs unavailable.
+   by the cutoff. Apply [Oracle FR-2](oracle.md#fr-2--pair-selection-and-execution)
+   to pending selections. Mark missing or uncertain pairs unavailable.
 
 Report sources reached, paths, new keys and classes, coverage, verified
 cases per CPU-hour, allocated and consumed CPU-hours, elapsed time, bytes
@@ -368,4 +369,6 @@ modes and five passes. Replay without regeneration or search.
 | FR-5–6 | With aligned inputs and controlled draws, both direct runs return floating-point tensors with value 1.08 on calls 1–9. Call 10 returns 1.00 for the reference and 1.16 for the mutant. Record only index 10 as out of tolerance. Sorting each side independently would miss the mismatch. In a separate fixture, record differences beyond tolerance at indices 1 and 10. Expect one mismatch and one eligible comparison in each case. |
 | FR-5–6 | In each AD mode, combine one out-of-tolerance block with a missing required block. Reverse block order and expect the same single mismatch, denominator one and retained gap. With only matching blocks and a gap, all blocks missing, or a mixed-build pair despite a differing block, expect skipped and no denominator entry. Complete agreement passes once. |
 | FR-5 | With eligible noncontiguous source S and contiguous variants C1 and C2 in fixed order, verify reference ID C1 even if C2 finishes first. With the same candidates, if C1 loses its specified representation at target entry and C2 remains eligible, verify reference ID C2, reference kind `contiguous` and denominator one. Without a contiguous candidate, expect S over noncontiguous variant V, then V if S is ineligible. A contiguous S wins over C1. |
+| FR-5–6 | Freeze noncontiguous S and contiguous C1 and C2 in that order at search end. Delay dispatch of C1 until S and C2 qualify. Keep the decision pending until C1 qualifies, then select C1. In a separate run, let C1 finish before C2 and verify the same ID. If C1 terminates without eligible evidence, select C2. Verify the recorded list, selected ID and finalization time in each run. |
+| FR-5–6 | At a reporting cutoff in the full run, let C2 qualify while C1 is still undispatched. Report unavailable with no denominator entry. Test recovery from interruptions before and after finalization. Verify the frozen order, unchanged cutoff report and one eligible comparison in the full run, with no extra calls or budget extension. |
 | FR-6 | Select five of 100 sources for depth. Verify both budgets, stable order, seeds, calls and initial learning state across uninterrupted CPU partitions. Report no-input APIs and timeouts separately. |
