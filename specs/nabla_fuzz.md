@@ -314,8 +314,12 @@ as subject to selection bias. There is no independent validation run.
 
 ## Research questions and required reporting
 
-Show all APIs and those with eligible evidence in all five searches for
-the same seed. Report per-seed outcomes, paired
+Keep every API and seed in the main table. A configuration with eligible
+primaries but only skipped checks contributes zero yield and no passes.
+Include an API and seed in the descriptive common subset only when each
+of C1–C5 has at least one RO `pass` or `mismatch` for that same pair.
+This subset leaves the main table and selection denominators unchanged.
+Report per-seed outcomes, paired
 differences, medians and ranges over available seeds with sample counts.
 Report attempts, sources, targets reached, eligible primaries, constructed
 groups, retained keys, verified arrivals and comparisons by mode. Separate
@@ -333,8 +337,10 @@ missing input, unsupported, skipped, timeout, crash and integration failures.
    and rediscoveries. Only verified common causes justify merging across
    APIs, seeds, configurations or baselines. Preserve every detection's
    baseline, configuration or shared native ID, seed, source, case, mode,
-   order, check and evidence. Publish the tuning union separately from
-   the selected configuration and the cross-baseline union.
+   order, check and evidence. In the cross-baseline transfer table, merge
+   only confirmed causes from each baseline's selected configuration.
+   Separately report the NablaFuzz union across C1–C5, including causes
+   exclusive to unselected configurations.
 2. **Oracle contribution.** Split R by RO-Value and RO-Jacobian and show
    overlap by mode and order. Report rates of surviving copying, reaching
    AD and qualifying for comparison. Distinguish unavailable from agreeing
@@ -397,3 +403,6 @@ modes and five passes. Replay without regeneration or search.
 | FR-6 | Two cases reaching one changed key for the same primary with five passes each yield one key and two cases. Verify more keys win first, then more cases, then lower CPU cost, then lower ID regardless of findings. Missing costs or zero verdicts throughout prevent transfer. Verify reuse of the selected row without another run or tuning on later baselines. |
 | FR-6 | With O={a}, M={a,b}, R={b,c}, credit b to mutation and c to RO. Retain a cause d found only by another configuration in the union. Confirming b again on another baseline preserves both records and one cause. |
 | FR-6 | With 10 native CPU seconds and five searches costing 2 seconds each, report 20 actual seconds and 12 attributed per configuration. A verdict committed after 2 search calls following 10 native calls first qualifies at attributed call 12. |
+| FR-2, FR-5–6 | On both sides return floating tensors `[NaN]` on calls 1 and 2. Expect native `NAN` on call 2. With `[1.0]` then `[NaN]` on each side expect `RANDOM` instead. In both fixtures retain both labels, skip direct RO-Value with no denominator entry and stop at two calls per side. Preserve any independently supported decisions. |
+| FR-6 | For API A at seed 42, C1–C4 each pass once and C5 has one eligible primary with only skips. Keep C5 at zero yield and zero passes in the main table and retain its primary for selection. Exclude A/42 from the common subset. At seed 43 with the same four passes and a C5 mismatch, include A/43 only. |
+| FR-6 | With selected NablaFuzz causes {a,b,c}, unselected-only d and another baseline's selected {b,e}, report {a,b,c,e} for transfer and {a,b,c,d} for NablaFuzz exploration. Keep both sources for b and no selected credit for d. |

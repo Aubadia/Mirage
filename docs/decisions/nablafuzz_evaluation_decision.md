@@ -54,3 +54,24 @@ retain work intervals, downtime and mandatory recovery.
   Git whitespace and python3 -B scripts/repository_checks.py staged passed.
   Documentation only. No runtime tests, baseline runs or external updates.
   Independent review and approval of the proposed choices remain pending.
+
+## Review follow-up from 2b34477a
+
+The request clarifies direct early exits, common support and transfer
+reporting. These details are design judgments applying the existing
+ten-pair rule, fixed ranking population and separate discovery sets.
+
+- Preserve native early exits. In torch_adtest.py lines 27–38 the first
+  equality test permits matching NaNs. The second uses the default false
+  in classes/torch_library.py lines 152–173 and 228–230 for floating
+  tensors. Short runs cannot establish a direct RO verdict.
+- Require an actual verdict in each configuration for descriptive
+  overlap. Keeping skipped cases in the primary population prevents
+  conditioning selection on successful execution.
+- Pool only selected results for transfer so exploratory discoveries
+  cannot inflate the chosen configuration's contribution.
+
+Verified 111 local links, checked related terms across specs and compared
+ranking, costs and existing acceptance cases byte for byte with 2b34477a.
+Whitespace and staged repository checks passed. Native classification
+was inspected read-only. No experiments or runtime tests ran.

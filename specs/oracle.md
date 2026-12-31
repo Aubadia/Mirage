@@ -163,7 +163,10 @@ comparison denominator. Exclude `skipped` decisions.
 - For ten eligible NablaFuzz direct observations per side, compare all ten
   in call order by matching index, with equal inputs and controlled draws at each
   index. RO-Value returns one `mismatch` if any pair differs under the rules
-  below, otherwise one `pass`.
+  below, otherwise one `pass`. If a normal native early exit leaves fewer
+  than ten eligible aligned pairs, mark direct RO-Value `skipped`. Keep
+  native labels and independently supported decisions. Never add calls
+  to complete the ten pairs.
 - For an eligible RO-Jacobian pair, compare all available aligned blocks.
   Any mismatch gives `mismatch` even when other required blocks are
   unavailable. Retain all unavailable block records regardless of verdict.
