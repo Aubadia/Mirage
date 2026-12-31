@@ -1,6 +1,6 @@
 # Parallel Execution
 
-Review draft. Split [NablaFuzz](nabla_fuzz.md) tests across CPUs by
+Split [NablaFuzz](nabla_fuzz.md) tests across CPUs by
 target function, method or module (API). All comparisons run on CPU.
 
 ## Units of work

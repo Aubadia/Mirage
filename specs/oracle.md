@@ -1,6 +1,6 @@
 # Oracle
 
-Review draft. A **representation** is how a tensor stores and interprets
+A **representation** is how a tensor stores and interprets
 values. The **Representation Oracle (RO)** checks whether a change in
 representation preserves outputs and derivatives when the function requires it.
 

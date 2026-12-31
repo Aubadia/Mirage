@@ -1,6 +1,6 @@
 # Representation Mutation Engine
 
-Review draft. The engine changes a tensor's **representation** (how values
+The engine changes a tensor's **representation** (how values
 are stored and interpreted) while preserving its logical values. It never
 calls the function under test (the target API).
 

@@ -1,6 +1,6 @@
 # Execution Environments
 
-Review draft. Run each baseline (comparison tool) with and without Mirage
+Run each baseline (comparison tool) with and without Mirage
 in the same native runtime. The environment fixes what code and libraries
 run together. The [components](architecture.md#shared-contracts) retain
 their interfaces, search policies and comparison rules.

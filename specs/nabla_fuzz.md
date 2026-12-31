@@ -1,6 +1,6 @@
 # NablaFuzz
 
-Review draft. NablaFuzz is Mirage's first baseline (comparison tool).
+NablaFuzz is Mirage's first baseline (comparison tool).
 Does changing how a tensor stores the same values expose defects that
 NablaFuzz misses?
 
