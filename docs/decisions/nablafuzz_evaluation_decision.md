@@ -93,3 +93,18 @@ with d0f49f72. All were unchanged. Checked 111 local links and searched
 the specs for obsolete ranking instructions. Whitespace and staged
 repository checks passed. This update is documentation only. No baseline
 or experiment ran. Independent review is pending.
+
+## FR-2 walkthrough after c09c0a12
+
+The owner requested a short Mirage-only explanation after Filter. Keep
+the native five steps intact. The CPU slice observation in
+nablafuzz_baseline_spec_decision.md lines 70–75 explains why the adapter
+rebuilds the group before differentiation and only observes target entry.
+Checked Engine FR-1 and FR-4, adapter FR-3–6, torch_adtest.py lines 173–185
+and helper_torch.py lines 114–124 and 240–326, including the filter bypass.
+No policy or runtime change.
+
+The existing unstaged line 3 removal of “Review draft. ” stays outside
+the commit. Verified the same unstaged hunk, byte-identical original text
+outside the insertion and 116 local links in the index. No baseline or
+runtime tests ran. Independent review remains pending.

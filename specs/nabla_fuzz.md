@@ -70,6 +70,31 @@ inputs and argument errors separately from derivative failures.
    The script always calls `Filter(fn, ...)`. Verify second-order findings
    separately on the actual gradient function.
 
+### Mirage mutation and execution
+
+**W/ Mirage only.** Native generation samples database records and calls
+`api.mutate()`. Mirage changes representation while preserving logical
+values. Reuse committed originals without resampling or rerunning them.
+For each [configuration](#fr-6--reproducible-comparisons), the
+[adapter](#fr-3--adapter-interface) calls the [Representation Mutation Engine](representation_mutation_engine.md#fr-1--mutation-interface)
+once per frozen source, device and eligible primary. Pass all relevant
+tensor slots to `Engine.mutate(inputs, primary, config)` and retain each
+returned validated variant and its group recipe.
+
+Native `clone().to(...)` can change strides, offsets or aliasing. Under
+[FR-4](#fr-4--preserve-the-representation-through-input-copying), temporarily
+override `helper_torch.CopyInputs` only for the isolated mutant. Keep native
+handling for other inputs and restore bindings in `finally`. After each
+applicable copy and type conversion, before enabling gradients or creating
+a dual, replay the recipe on fresh storage for the whole group without
+searching again. Preserve current values, numerical perturbations and sharing.
+
+At every target API entry, including paths that bypass `CopyInputs`, verify
+inputs without replacing them. Record lost or unverifiable representations,
+keep native labels and [limit attribution](#fr-5--attribute-a-finding-to-the-checks-that-saw-it)
+to verified changes. Submit only eligible observations to the RO without
+extra target calls.
+
 ## FR-3 — Adapter interface
 
 A **case** runs all applicable native checks on one original or mutant.
