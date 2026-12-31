@@ -2,6 +2,8 @@
 
 Mirage is a research project for testing deep learning framework correctness across tensor representations.
 
+See the [experiment logging review draft](specs/experiment_logging.md) for proposed local retention and Grafana delivery.
+
 ## Install from source
 
 Install uv using the [official installation guide](https://docs.astral.sh/uv/getting-started/installation/). Clone or download this repository, open a terminal in its root, and run the following commands.
