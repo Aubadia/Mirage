@@ -10,7 +10,9 @@ at search end, wait for possible higher priorities, preserve cutoff results
 and prevent duplicate counts on recovery. Keep native labels, calls and
 budgets unchanged. The owner subsequently required first recoverable
 commit as the statistical boundary and mandatory recovery of all decisions
-supported by durable evidence. Only specifications and this log are in scope.
+supported by durable evidence. The owner also approved common active
+time accounting and explicit closure of call limits after restart.
+Only specifications and this log are in scope.
 
 ## Inherited behavior
 
@@ -63,6 +65,16 @@ supported by durable evidence. Only specifications and this log are in scope.
   comparison of saved evidence preserves late findings without reopening
   the execution budget or backdating a verdict. Reuse the first commit
   to prevent duplicate credit.
+- Both workflows use the union of actual work intervals per item.
+  Recovery and durable writes consume time even when they overlap other
+  work. Reporting downtime separately avoids charging an outage or
+  granting a fresh budget. Uncertain timing cannot establish time credit
+  and leaves the independent call comparison intact.
+- Clarify the no-backfill rule in `5fecb6ce`. Entry to call N+1 seals N.
+  Without another call, finish the required inventory and all supported
+  verdict commits before sealing N. Otherwise an early report could
+  suppress a mismatch recovered at the same call count. Preserve each
+  provisional snapshot and the sealed result separately across restarts.
 
 ## Verification and limits
 
@@ -89,3 +101,9 @@ supported by durable evidence. Only specifications and this log are in scope.
   the first commit during call N+1 misses N even after recovery. Reviewed
   recovery before and after commit, repeated crashes and missing evidence
   against Parallel Execution FR-5. Runtime behavior remains untested.
+- For the timing and call limit revision, staged repository and whitespace
+  checks passed. Verified 53 Markdown anchors and preserved all acceptance
+  cases from `5fecb6ce`. Decimal arithmetic confirmed 9.5 seconds of work
+  exceeds 9.25 and meets 9.5 exactly, with 5 seconds of downtime separate.
+  Traced recovery at N with and without a provisional report to the same
+  single mismatch. Entry to N+1 before recovery excludes it at N.

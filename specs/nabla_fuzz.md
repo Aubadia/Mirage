@@ -338,11 +338,13 @@ failures.
    sign or conjugation, channels-last storage (adjacent channel elements)
    and combinations. These groups overlap. Report associations only.
 4. **Efficiency.** Compare full runs and two predefined limits per API and
-   seed, equal target calls and equal elapsed time. Follow execution order.
+   seed, equal target calls and equal [elapsed work time](parallel_execution.md#fr-2--own-each-item-once).
+   Follow execution order.
    Charge partial work and every actual call in repeats, Jacobians, numerical
    checks, gradient functions and filtering. Credit only evidence complete
    by the cutoff. For RO checks use the [first recoverable verdict commit](oracle.md#fr-2--pair-selection-and-execution)
-   for each limit. Report retained findings separately from budgeted counts.
+   for each limit. Separate provisional snapshots from sealed call reports
+   and retained findings from budgeted counts.
    Mark missing or uncertain pairs unavailable.
 
 Report sources reached, paths, new keys and classes, coverage, verified
@@ -374,4 +376,6 @@ modes and five passes. Replay without regeneration or search.
 | FR-5–6 | At a reporting cutoff in the full run, let C2 qualify while C1 is still undispatched. Report unavailable with no denominator entry. Test recovery from interruptions before and after finalization. Verify the frozen order, unchanged cutoff report and one eligible comparison in the full run, with no extra calls or budget extension. |
 | FR-5–6 | Select the reference, then finish computing a mismatch at second 9. Commit at second 11. First report the 10-second cutoff afterward and expect unavailable with no denominator entry. At 11 seconds count one mismatch and one comparison. |
 | FR-5–6 | Commit at exactly N target calls and count once at limit N. In a separate run compute at N but commit during call N+1. Expect unavailable at N and one eligible comparison at N+1, even after recovery. |
+| FR-5–6 | After 9 seconds of work and 5 seconds of downtime, spend 0.5 seconds recovering and committing results on each side. Verify 9.5 seconds of work and 5 seconds reported separately. For an eligible RO verdict first committed at recovery end, expect unavailable at 9.25 seconds and one comparison at 9.5. Count overlapping writes once. With uncertain timing, verify unavailable time credit without changing call credit. |
+| FR-5–6 | After the last call N, recover a mismatch at N with and without a provisional report before recovery. Seal after inventory and commit. Expect the same one mismatch and one comparison in both runs. Preserve the provisional snapshot showing unavailable. In a separate run, let N+1 enter before recovery and verify N stays sealed and excludes that mismatch. |
 | FR-6 | Select five of 100 sources for depth. Verify both budgets, stable order, seeds, calls and initial learning state across uninterrupted CPU partitions. Report no-input APIs and timeouts separately. |

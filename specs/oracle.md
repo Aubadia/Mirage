@@ -125,16 +125,26 @@ share storage. Never differentiate through construction. Record an actual
 
 Reference selection settles the pair. Computing the verdict supplies a
 result. For statistics, a check becomes final only at its first durable,
-recoverable verdict commit. Record the item's cumulative elapsed time and
-target call count at that commit, carrying both across restarts. Count
+recoverable verdict commit. Record the item's [cumulative work time](parallel_execution.md#fr-2--own-each-item-once)
+and target call count at that commit, carrying both across restarts. Count
 each target call at entry, including interrupted calls.
 
-Apply the two reporting limits independently. A commit qualifies at time
-`T` if its elapsed time is `<= T`, and at call limit `N` if its count is
-`<= N` (before call `N+1` starts). Without a qualifying commit, report
-the check as unavailable and exclude it from that denominator. Use the
-original commit values even for reports first produced later. Never
-backfill an earlier cutoff. Retain late verdicts in the final record.
+Apply the two reporting limits independently using the original commit
+values, even for reports first produced later.
+
+- At time `T`, require verified cumulative work time `<= T`. If timing
+  evidence cannot establish eligibility, mark the time result unavailable.
+- At call limit `N`, require a count `<= N`. Entry to call `N+1` seals
+  the result for `N`. If there is no next call, seal only after execution
+  ends, all required checks have been inventoried and every supported
+  verdict has been durably committed. Before sealing, label reports
+  provisional and retain each original snapshot. A verdict first committed
+  on recovery at the same unsealed count qualifies even if a provisional
+  report omitted it. Reporting never triggers sealing.
+
+Without a qualifying commit, report the check as unavailable and exclude
+it from that denominator. Never backfill a past time cutoff or a sealed
+call limit. Retain late verdicts in the final record.
 [Recovery](parallel_execution.md#fr-5--resume-with-two-checkpoints)
 must complete supported decisions. Neither selection nor recovery may
 add target calls or extend budgets.

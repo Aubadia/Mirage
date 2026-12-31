@@ -97,7 +97,11 @@ status and reconcile missing items.
    and [feedback order](representation_mutation_engine.md#fr-3--search-and-retention)
    across partitions.
 5. Enforce the [study limit](nabla_fuzz.md#end-to-end-comparison) across
-   restarts. Timeout ends the item. Mark interrupted cases with surviving
+   restarts. On both sides accumulate elapsed time per item as the union
+   of actual work intervals across launches, including recovery and
+   durable writes. Count overlapping work once. Exclude downtime and
+   report it separately. Never reset the budget or infer missing time.
+   Timeout ends the item. Mark interrupted cases with surviving
    evidence. Distinguish crashes, timeouts, infrastructure failures and
    expected exceptions. Continue independent items. Exit nonzero for
    incomplete work or infrastructure failures. A discrepancy alone does
@@ -134,7 +138,7 @@ and [batch driver names](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/torch_t
 | --- | --- |
 | `log.txt` | Three lines per completed API. Name, then nonzero first- and second-order counts on separate lines. |
 | `log.csv` | One headerless row per completed API. Name and 18 counts per order including zeros in [ResType order](../baseline/NablaFuzz/NablaFuzz-PyTorch-Jax/src/constant/returntypes.py). No extra columns. |
-| `time.csv` | API and elapsed worker seconds per terminated item, including crashes and timeouts. Account for filtering and recovery separately. |
+| `time.csv` | API and elapsed worker seconds per terminated item, including crashes and timeouts. Report filtering and recovery separately. Include recovery in FR-2 elapsed time. |
 | `temp.py` | Before execution replace the active program and record case ID, order and fingerprint in progress. Invalidate before advancing. |
 | Process failures | List the API in the crash or timeout file. Save diagnostics in `crash.log` and the verified program in `run-crash/` or `run-timeout/`. Flag missing evidence. |
 
@@ -215,7 +219,9 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
    for validated groups, replay data and learning. Flag incomplete traces.
 2. Save item and plan IDs, next position, spent budgets, pending groups, source
    and random states, search decisions, coverage, counts, committed lengths
-   and filter backlog. Preserve frozen candidate lists and pending selections.
+   and filter backlog. Preserve work interval evidence, downtime, provisional
+   snapshots and [sealed call limits](oracle.md#fr-2--pair-selection-and-execution).
+   Preserve frozen candidate lists and pending selections.
    Keep durable selection evidence and required snapshots until the
    verdict commits.
    Keep the reference ID, verdict and [first commit time and call count](oracle.md#fr-2--pair-selection-and-execution)
@@ -230,14 +236,15 @@ last checkpoint. Rotate at a recorded size or work interval even mid-search.
    uncommitted data, even complete lines.
    Verify identities, files and counts. Stop on ambiguity or loss of both
    checkpoints.
-5. On every recovery inventory all expected RO checks against committed
-   verdicts, including cases with no recorded selection yet. Reuse each
-   first commit unchanged and count it only once across crashes, recovery
-   and replay. For each unfinished check with sufficient durable
-   observations and selection evidence, restore the frozen order, apply
+5. On every recovery and at execution end, inventory all expected RO
+   checks against committed verdicts, including cases with no recorded
+   selection yet. Reuse each first commit unchanged and count it only
+   once across crashes, recovery and replay. For each unfinished check
+   with sufficient durable observations and selection evidence, restore
+   the frozen order, apply
    [Oracle FR-2 and FR-3](oracle.md#fr-2--pair-selection-and-execution)
    and durably commit the result, including mismatches, even after budget
-   expiry. Use the actual recovery commit time and call count. Keep
+   expiry. Use the actual first commit time and call count. Keep
    unresolved candidates pending and identify missing evidence explicitly.
    Record reasoned skips for established ineligibility. Never infer missing
    observations, repeat target calls or extend execution limits.
